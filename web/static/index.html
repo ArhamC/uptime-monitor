@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Uptime Monitor</title>
+  <title>Uptime Monitor: is it up?</title>
+  <meta name="description" content="Live status of popular websites, checked every minute. Check any site instantly, or sign up to monitor your own and get alerts.">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -12,92 +13,136 @@
       <span class="pulse" aria-hidden="true"></span>
       <h1>Uptime Monitor</h1>
     </div>
-    <div class="top-right" id="top-right" hidden>
-      <div class="summary" id="summary" aria-live="polite"></div>
+    <!-- Logged out -->
+    <div class="top-right" id="guest-nav">
+      <button class="ghost" id="login-open" type="button">Log in</button>
+      <button id="signup-open" type="button">Sign up</button>
+    </div>
+    <!-- Logged in -->
+    <div class="top-right" id="user-nav" hidden>
       <span class="who" id="who"></span>
       <button class="ghost" id="settings-toggle" type="button" aria-expanded="false" aria-controls="settings">Alerts</button>
       <button class="ghost" id="logout" type="button">Log out</button>
     </div>
   </header>
 
-  <!-- Shown when logged out -->
-  <main id="auth-view" class="auth" hidden>
-    <section class="panel auth-panel">
-      <h2 id="auth-title">Log in</h2>
-      <form id="auth-form">
-        <label>
-          <span>Email</span>
-          <input name="email" type="email" autocomplete="email" required>
-        </label>
-        <label>
-          <span>Password</span>
-          <input name="password" type="password" autocomplete="current-password" required minlength="8" maxlength="72">
-        </label>
-        <button type="submit" id="auth-submit">Log in</button>
+  <main>
+    <section class="hero">
+      <h2>Is it up?</h2>
+      <p>Live status of popular websites, checked every minute. Search the list, or type any address to check it right now.</p>
+      <form id="search-form" class="search" role="search" autocomplete="off">
+        <input id="search" type="search" placeholder="Search, or check any site: example.com" aria-label="Search sites or enter a website">
+        <button type="submit">Check</button>
       </form>
-      <p class="form-error" id="auth-error" role="alert"></p>
-      <p class="switch">
-        <span id="switch-text">No account yet?</span>
-        <button class="link" id="auth-switch" type="button">Create one</button>
-      </p>
-    </section>
-  </main>
+      <p class="search-hint" id="search-hint" aria-live="polite"></p>
 
-  <!-- Shown when logged in -->
-  <main id="app-view" hidden>
-    <section class="panel" id="settings" hidden>
-      <h2>Alerts</h2>
-      <p class="hint">Get a message when a site fails 2 checks in a row, and again when it recovers.</p>
-      <form id="settings-form" autocomplete="off">
-        <label class="grow">
-          <span>Discord webhook URL</span>
-          <input name="discord_webhook" type="url" placeholder="https://discord.com/api/webhooks/…">
-          <small>In Discord: channel settings → Integrations → Webhooks → New Webhook → Copy URL</small>
-        </label>
-        <label class="grow">
-          <span>Email</span>
-          <input name="alert_email" type="email" placeholder="you@example.com">
-          <small id="email-note"></small>
-        </label>
-        <div class="actions">
-          <button type="submit">Save</button>
-          <button class="ghost" id="test-alert" type="button">Send test alert</button>
+      <article class="check-result" id="check-result" hidden aria-live="polite">
+        <div class="check-head">
+          <span class="badge" id="check-badge"></span>
+          <a class="check-url" id="check-url" target="_blank" rel="noopener noreferrer"></a>
+          <button class="link" id="check-track" type="button">Monitor this site</button>
         </div>
-      </form>
-      <p class="form-msg" id="settings-msg" role="status"></p>
+        <p class="check-detail" id="check-detail"></p>
+      </article>
     </section>
 
-    <section class="panel">
-      <h2>Add a site</h2>
-      <form id="add-form" autocomplete="off">
-        <label>
-          <span>Name</span>
-          <input name="name" placeholder="My blog" required maxlength="100">
-        </label>
-        <label class="grow">
-          <span>URL</span>
-          <input name="url" type="url" placeholder="https://example.com" required>
-        </label>
-        <label>
-          <span>Check every</span>
-          <select name="interval_seconds">
-            <option value="10">10 seconds</option>
-            <option value="30">30 seconds</option>
-            <option value="60" selected>1 minute</option>
-            <option value="300">5 minutes</option>
-            <option value="900">15 minutes</option>
-          </select>
-        </label>
-        <button type="submit">Add site</button>
-      </form>
-      <p class="form-error" id="form-error" role="alert"></p>
+    <!-- Logged in: your own sites -->
+    <section id="mine" hidden>
+      <section class="panel" id="settings" hidden>
+        <h2>Alerts</h2>
+        <p class="hint">Get a message when one of your sites fails 2 checks in a row, and again when it recovers.</p>
+        <form id="settings-form" autocomplete="off">
+          <label class="grow">
+            <span>Discord webhook URL</span>
+            <input name="discord_webhook" type="url" placeholder="https://discord.com/api/webhooks/…">
+            <small>In Discord: channel settings → Integrations → Webhooks → New Webhook → Copy URL</small>
+          </label>
+          <label class="grow">
+            <span>Email</span>
+            <input name="alert_email" type="email" placeholder="you@example.com">
+            <small id="email-note"></small>
+          </label>
+          <div class="actions">
+            <button type="submit">Save</button>
+            <button class="ghost" id="test-alert" type="button">Send test alert</button>
+          </div>
+        </form>
+        <p class="form-msg" id="settings-msg" role="status"></p>
+      </section>
+
+      <div class="section-head">
+        <h2>Your sites</h2>
+        <span class="summary" id="mine-summary"></span>
+      </div>
+      <section class="panel">
+        <form id="add-form" autocomplete="off">
+          <label>
+            <span>Name</span>
+            <input name="name" placeholder="My blog" required maxlength="100">
+          </label>
+          <label class="grow">
+            <span>URL</span>
+            <input name="url" type="url" placeholder="https://example.com" required>
+          </label>
+          <label>
+            <span>Check every</span>
+            <select name="interval_seconds">
+              <option value="10">10 seconds</option>
+              <option value="30">30 seconds</option>
+              <option value="60" selected>1 minute</option>
+              <option value="300">5 minutes</option>
+              <option value="900">15 minutes</option>
+            </select>
+          </label>
+          <button type="submit">Add site</button>
+        </form>
+        <p class="form-error" id="form-error" role="alert"></p>
+      </section>
+      <div class="grid" id="mine-grid"></div>
+      <p class="empty" id="mine-empty" hidden>No sites yet. Add one above to start monitoring it.</p>
+    </section>
+
+    <!-- Logged out: invitation -->
+    <section class="panel cta" id="cta">
+      <div>
+        <strong>Monitor your own websites</strong>
+        <p>Create a free account to watch your sites around the clock and get a Discord or email alert when one goes down.</p>
+      </div>
+      <button id="cta-signup" type="button">Create free account</button>
     </section>
 
     <section>
-      <div class="grid" id="sites"></div>
-      <p class="empty" id="empty" hidden>No sites yet. Add one above to start monitoring.</p>
+      <div class="section-head">
+        <h2>Popular sites</h2>
+        <span class="summary" id="public-summary">Loading…</span>
+      </div>
+      <div class="grid" id="public-grid"></div>
+      <p class="empty" id="public-empty" hidden>No sites match your search.</p>
     </section>
   </main>
+
+  <dialog id="auth-dialog" aria-labelledby="auth-title">
+    <form method="dialog" class="dialog-close">
+      <button class="link" aria-label="Close">✕</button>
+    </form>
+    <h2 id="auth-title">Log in</h2>
+    <form id="auth-form">
+      <label>
+        <span>Email</span>
+        <input name="email" type="email" autocomplete="email" required>
+      </label>
+      <label>
+        <span>Password</span>
+        <input name="password" type="password" autocomplete="current-password" required minlength="8" maxlength="72">
+      </label>
+      <button type="submit" id="auth-submit">Log in</button>
+    </form>
+    <p class="form-error" id="auth-error" role="alert"></p>
+    <p class="switch">
+      <span id="switch-text">No account yet?</span>
+      <button class="link" id="auth-switch" type="button">Create one</button>
+    </p>
+  </dialog>
 
   <template id="site-template">
     <article class="card">
