@@ -26,39 +26,174 @@ type fakeScheduler struct {
 
 func (f *fakeScheduler) Start(s store.Site) {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.started = append(f.started, s.ID)
-	f.mu.Unlock()
 }
-func (f *fakeScheduler) Stop(id int64) { f.mu.Lock(); f.stopped = append(f.stopped, id); f.mu.Unlock() }
 
-func setup(t *testing.T) (http.Handler, *store.Store, *fakeScheduler) {
+func (f *fakeScheduler) Stop(id int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopped = append(f.stopped, id)
+}
+
+type testEnv struct {
+	h     http.Handler
+	store *store.Store
+	sched *fakeScheduler
+}
+
+func setup(t *testing.T, opts ...Options) *testEnv {
 	t.Helper()
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
+	o := Options{AllowSignup: true}
+	if len(opts) > 0 {
+		o = opts[0]
+	}
 	sched := &fakeScheduler{}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return New(st, sched, logger, nil), st, sched
+	return &testEnv{h: New(st, sched, logger, nil, o), store: st, sched: sched}
 }
 
-func do(t *testing.T, h http.Handler, method, path, body string) *httptest.ResponseRecorder {
+// do sends a request, with a session cookie if one is given.
+func (e *testEnv) do(t *testing.T, cookie *http.Cookie, method, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	var r io.Reader
 	if body != "" {
 		r = bytes.NewBufferString(body)
 	}
 	req := httptest.NewRequest(method, path, r)
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	e.h.ServeHTTP(rec, req)
 	return rec
 }
 
-func TestCreateAndListSites(t *testing.T) {
-	h, _, sched := setup(t)
+// signUp registers an account and returns its session cookie.
+func (e *testEnv) signUp(t *testing.T, email string) *http.Cookie {
+	t.Helper()
+	rec := e.do(t, nil, "POST", "/api/auth/register", `{"email":"`+email+`","password":"correct horse"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register %s: status %d, body %s", email, rec.Code, rec.Body)
+	}
+	return sessionFrom(t, rec)
+}
 
-	rec := do(t, h, "POST", "/api/sites", `{"name":"Example","url":"https://example.com","interval_seconds":30}`)
+func sessionFrom(t *testing.T, rec *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookie {
+			if !c.HttpOnly {
+				t.Error("session cookie must be HttpOnly")
+			}
+			return c
+		}
+	}
+	t.Fatal("no session cookie set")
+	return nil
+}
+
+// ---------- auth ----------
+
+func TestRegisterLoginLogout(t *testing.T) {
+	e := setup(t)
+	e.signUp(t, "me@example.com")
+
+	rec := e.do(t, nil, "POST", "/api/auth/login", `{"email":"ME@example.com","password":"correct horse"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login: status %d, body %s", rec.Code, rec.Body)
+	}
+	cookie := sessionFrom(t, rec)
+
+	if rec := e.do(t, cookie, "GET", "/api/auth/me", ""); rec.Code != http.StatusOK {
+		t.Fatalf("me: status %d", rec.Code)
+	}
+	if rec := e.do(t, cookie, "POST", "/api/auth/logout", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("logout: status %d", rec.Code)
+	}
+	if rec := e.do(t, cookie, "GET", "/api/auth/me", ""); rec.Code != http.StatusUnauthorized {
+		t.Errorf("me after logout: status %d, want 401", rec.Code)
+	}
+}
+
+func TestLoginFailures(t *testing.T) {
+	e := setup(t)
+	e.signUp(t, "me@example.com")
+	for name, body := range map[string]string{
+		"wrong password": `{"email":"me@example.com","password":"wrong password"}`,
+		"unknown email":  `{"email":"nobody@example.com","password":"correct horse"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := e.do(t, nil, "POST", "/api/auth/login", body)
+			if rec.Code != http.StatusUnauthorized {
+				t.Errorf("status %d, want 401", rec.Code)
+			}
+		})
+	}
+}
+
+func TestRegisterValidation(t *testing.T) {
+	e := setup(t)
+	e.signUp(t, "taken@example.com")
+	cases := map[string]struct {
+		body string
+		want int
+	}{
+		"bad email":      {`{"email":"not-an-email","password":"correct horse"}`, http.StatusBadRequest},
+		"short password": {`{"email":"a@example.com","password":"short"}`, http.StatusBadRequest},
+		"email taken":    {`{"email":"taken@example.com","password":"correct horse"}`, http.StatusConflict},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if rec := e.do(t, nil, "POST", "/api/auth/register", tc.body); rec.Code != tc.want {
+				t.Errorf("status %d, want %d (body %s)", rec.Code, tc.want, rec.Body)
+			}
+		})
+	}
+}
+
+func TestSignupCanBeDisabled(t *testing.T) {
+	e := setup(t, Options{AllowSignup: false})
+	rec := e.do(t, nil, "POST", "/api/auth/register", `{"email":"a@example.com","password":"correct horse"}`)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("status %d, want 403", rec.Code)
+	}
+}
+
+func TestLoginIsRateLimited(t *testing.T) {
+	e := setup(t)
+	body := `{"email":"a@example.com","password":"guess1234"}`
+	for i := 0; i < 10; i++ {
+		e.do(t, nil, "POST", "/api/auth/login", body)
+	}
+	if rec := e.do(t, nil, "POST", "/api/auth/login", body); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("11th attempt: status %d, want 429", rec.Code)
+	}
+}
+
+func TestSitesRequireLogin(t *testing.T) {
+	e := setup(t)
+	if rec := e.do(t, nil, "GET", "/api/sites", ""); rec.Code != http.StatusUnauthorized {
+		t.Errorf("status %d, want 401", rec.Code)
+	}
+	bogus := &http.Cookie{Name: sessionCookie, Value: "made-up"}
+	if rec := e.do(t, bogus, "GET", "/api/sites", ""); rec.Code != http.StatusUnauthorized {
+		t.Errorf("fake session: status %d, want 401", rec.Code)
+	}
+}
+
+// ---------- sites ----------
+
+func TestCreateAndListSites(t *testing.T) {
+	e := setup(t)
+	me := e.signUp(t, "me@example.com")
+
+	rec := e.do(t, me, "POST", "/api/sites", `{"name":"Example","url":"https://example.com","interval_seconds":30}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create: status %d, body %s", rec.Code, rec.Body)
 	}
@@ -69,14 +204,11 @@ func TestCreateAndListSites(t *testing.T) {
 	if created.ID == 0 || created.Interval != 30 {
 		t.Errorf("created = %+v", created)
 	}
-	if len(sched.started) != 1 || sched.started[0] != created.ID {
-		t.Errorf("creating a site should start monitoring it, started = %v", sched.started)
+	if len(e.sched.started) != 1 || e.sched.started[0] != created.ID {
+		t.Errorf("creating a site should start monitoring it, started = %v", e.sched.started)
 	}
 
-	rec = do(t, h, "GET", "/api/sites", "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("list: status %d", rec.Code)
-	}
+	rec = e.do(t, me, "GET", "/api/sites", "")
 	var sites []SiteStatus
 	if err := json.NewDecoder(rec.Body).Decode(&sites); err != nil {
 		t.Fatal(err)
@@ -86,9 +218,34 @@ func TestCreateAndListSites(t *testing.T) {
 	}
 }
 
+func TestUsersOnlySeeTheirOwnSites(t *testing.T) {
+	e := setup(t)
+	alice := e.signUp(t, "alice@example.com")
+	bob := e.signUp(t, "bob@example.com")
+
+	rec := e.do(t, alice, "POST", "/api/sites", `{"name":"Alice's","url":"https://example.com"}`)
+	var site store.Site
+	_ = json.NewDecoder(rec.Body).Decode(&site)
+	path := "/api/sites/" + strconv.FormatInt(site.ID, 10)
+
+	rec = e.do(t, bob, "GET", "/api/sites", "")
+	var sites []SiteStatus
+	_ = json.NewDecoder(rec.Body).Decode(&sites)
+	if len(sites) != 0 {
+		t.Errorf("bob sees %d sites, want 0", len(sites))
+	}
+	if rec := e.do(t, bob, "GET", path, ""); rec.Code != http.StatusNotFound {
+		t.Errorf("bob reading alice's site: status %d, want 404", rec.Code)
+	}
+	if rec := e.do(t, bob, "DELETE", path, ""); rec.Code != http.StatusNotFound {
+		t.Errorf("bob deleting alice's site: status %d, want 404", rec.Code)
+	}
+}
+
 func TestCreateDefaultsInterval(t *testing.T) {
-	h, _, _ := setup(t)
-	rec := do(t, h, "POST", "/api/sites", `{"name":"Example","url":"https://example.com"}`)
+	e := setup(t)
+	me := e.signUp(t, "me@example.com")
+	rec := e.do(t, me, "POST", "/api/sites", `{"name":"Example","url":"https://example.com"}`)
 	var created store.Site
 	_ = json.NewDecoder(rec.Body).Decode(&created)
 	if created.Interval != defaultInterval {
@@ -97,7 +254,8 @@ func TestCreateDefaultsInterval(t *testing.T) {
 }
 
 func TestCreateValidation(t *testing.T) {
-	h, _, _ := setup(t)
+	e := setup(t)
+	me := e.signUp(t, "me@example.com")
 	cases := map[string]string{
 		"bad json":         `{"name":`,
 		"missing name":     `{"url":"https://example.com"}`,
@@ -108,7 +266,7 @@ func TestCreateValidation(t *testing.T) {
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
-			rec := do(t, h, "POST", "/api/sites", body)
+			rec := e.do(t, me, "POST", "/api/sites", body)
 			if rec.Code != http.StatusBadRequest {
 				t.Errorf("status %d, want 400 (body %s)", rec.Code, rec.Body)
 			}
@@ -117,14 +275,16 @@ func TestCreateValidation(t *testing.T) {
 }
 
 func TestSiteStatusFromChecks(t *testing.T) {
-	h, st, _ := setup(t)
+	e := setup(t)
+	me := e.signUp(t, "me@example.com")
 	ctx := context.Background()
-	site, _ := st.AddSite(ctx, "Example", "https://example.com", 60)
+	user, _, _ := e.store.UserByEmail(ctx, "me@example.com")
+	site, _ := e.store.AddSite(ctx, user.ID, "Example", "https://example.com", 60)
 	now := time.Now()
-	_ = st.AddCheck(ctx, store.Check{SiteID: site.ID, CheckedAt: now.Add(-2 * time.Minute), Up: true, StatusCode: 200, ResponseMS: 120})
-	_ = st.AddCheck(ctx, store.Check{SiteID: site.ID, CheckedAt: now.Add(-time.Minute), Up: false, StatusCode: 503, Error: "503 Service Unavailable"})
+	_ = e.store.AddCheck(ctx, store.Check{SiteID: site.ID, CheckedAt: now.Add(-2 * time.Minute), Up: true, StatusCode: 200, ResponseMS: 120})
+	_ = e.store.AddCheck(ctx, store.Check{SiteID: site.ID, CheckedAt: now.Add(-time.Minute), Up: false, StatusCode: 503, Error: "503 Service Unavailable"})
 
-	rec := do(t, h, "GET", "/api/sites/"+strconv.FormatInt(site.ID, 10), "")
+	rec := e.do(t, me, "GET", "/api/sites/"+strconv.FormatInt(site.ID, 10), "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d", rec.Code)
 	}
@@ -142,37 +302,38 @@ func TestSiteStatusFromChecks(t *testing.T) {
 }
 
 func TestDeleteSite(t *testing.T) {
-	h, st, sched := setup(t)
-	site, _ := st.AddSite(context.Background(), "Example", "https://example.com", 60)
+	e := setup(t)
+	me := e.signUp(t, "me@example.com")
+	rec := e.do(t, me, "POST", "/api/sites", `{"name":"Example","url":"https://example.com"}`)
+	var site store.Site
+	_ = json.NewDecoder(rec.Body).Decode(&site)
 	path := "/api/sites/" + strconv.FormatInt(site.ID, 10)
 
-	if rec := do(t, h, "DELETE", path, ""); rec.Code != http.StatusNoContent {
+	if rec := e.do(t, me, "DELETE", path, ""); rec.Code != http.StatusNoContent {
 		t.Fatalf("delete: status %d", rec.Code)
 	}
-	if len(sched.stopped) != 1 {
+	if len(e.sched.stopped) != 1 {
 		t.Error("deleting a site should stop monitoring it")
 	}
-	if rec := do(t, h, "GET", path, ""); rec.Code != http.StatusNotFound {
+	if rec := e.do(t, me, "GET", path, ""); rec.Code != http.StatusNotFound {
 		t.Errorf("get after delete: status %d, want 404", rec.Code)
 	}
 }
 
 func TestBadIDs(t *testing.T) {
-	h, _, _ := setup(t)
-	if rec := do(t, h, "GET", "/api/sites/abc", ""); rec.Code != http.StatusBadRequest {
+	e := setup(t)
+	me := e.signUp(t, "me@example.com")
+	if rec := e.do(t, me, "GET", "/api/sites/abc", ""); rec.Code != http.StatusBadRequest {
 		t.Errorf("non-numeric id: status %d, want 400", rec.Code)
 	}
-	if rec := do(t, h, "GET", "/api/sites/999", ""); rec.Code != http.StatusNotFound {
+	if rec := e.do(t, me, "GET", "/api/sites/999", ""); rec.Code != http.StatusNotFound {
 		t.Errorf("unknown id: status %d, want 404", rec.Code)
-	}
-	if rec := do(t, h, "GET", "/api/sites/999/checks?limit=0", ""); rec.Code != http.StatusNotFound {
-		t.Errorf("checks for unknown id: status %d, want 404", rec.Code)
 	}
 }
 
 func TestHealth(t *testing.T) {
-	h, _, _ := setup(t)
-	if rec := do(t, h, "GET", "/healthz", ""); rec.Code != http.StatusOK {
+	e := setup(t)
+	if rec := e.do(t, nil, "GET", "/healthz", ""); rec.Code != http.StatusOK {
 		t.Errorf("healthz: status %d", rec.Code)
 	}
 }

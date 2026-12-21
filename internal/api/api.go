@@ -22,11 +22,18 @@ type Scheduler interface {
 	Stop(siteID int64)
 }
 
+// Options are server settings that come from configuration.
+type Options struct {
+	AllowSignup bool // let anyone create an account
+	TrustProxy  bool // running behind a reverse proxy (e.g. Fly.io) that sets X-Forwarded-* headers
+}
+
 const (
 	historyLength   = 30 // checks shown in each dashboard bar chart
 	minInterval     = 10
 	maxInterval     = 3600
 	defaultInterval = 60
+	maxSitesPerUser = 50
 )
 
 // Server holds the API's dependencies.
@@ -34,25 +41,39 @@ type Server struct {
 	store     *store.Store
 	scheduler Scheduler
 	logger    *slog.Logger
-	static    fs.FS
+	opts      Options
+	limiter   *rateLimiter
 }
 
 // New builds the HTTP handler for the whole app.
-func New(st *store.Store, sched Scheduler, logger *slog.Logger, static fs.FS) http.Handler {
-	s := &Server{store: st, scheduler: sched, logger: logger, static: static}
+func New(st *store.Store, sched Scheduler, logger *slog.Logger, static fs.FS, opts Options) http.Handler {
+	s := &Server{
+		store:     st,
+		scheduler: sched,
+		logger:    logger,
+		opts:      opts,
+		limiter:   newRateLimiter(10, time.Minute),
+	}
 
 	// Go 1.22+ routing: method and path wildcards right in the pattern.
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
-	mux.HandleFunc("GET /api/sites", s.listSites)
-	mux.HandleFunc("POST /api/sites", s.createSite)
-	mux.HandleFunc("GET /api/sites/{id}", s.getSite)
-	mux.HandleFunc("DELETE /api/sites/{id}", s.deleteSite)
-	mux.HandleFunc("GET /api/sites/{id}/checks", s.listChecks)
+
+	mux.HandleFunc("POST /api/auth/register", s.limit(s.register))
+	mux.HandleFunc("POST /api/auth/login", s.limit(s.login))
+	mux.HandleFunc("POST /api/auth/logout", s.logout)
+	mux.HandleFunc("GET /api/auth/me", s.requireUser(s.me))
+
+	mux.HandleFunc("GET /api/sites", s.requireUser(s.listSites))
+	mux.HandleFunc("POST /api/sites", s.requireUser(s.createSite))
+	mux.HandleFunc("GET /api/sites/{id}", s.requireUser(s.getSite))
+	mux.HandleFunc("DELETE /api/sites/{id}", s.requireUser(s.deleteSite))
+	mux.HandleFunc("GET /api/sites/{id}/checks", s.requireUser(s.listChecks))
+
 	if static != nil {
 		mux.Handle("GET /", http.FileServerFS(static))
 	}
-	return s.logRequests(mux)
+	return s.securityHeaders(s.logRequests(mux))
 }
 
 // SiteStatus is a site plus everything the dashboard needs to draw it.
@@ -69,7 +90,8 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listSites(w http.ResponseWriter, r *http.Request) {
-	sites, err := s.store.ListSites(r.Context())
+	user := currentUser(r.Context())
+	sites, err := s.store.ListSites(r.Context(), user.ID)
 	if err != nil {
 		s.serverError(w, err)
 		return
@@ -106,20 +128,26 @@ type createRequest struct {
 }
 
 func (s *Server) createSite(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r.Context())
 	var req createRequest
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON body")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	if msg := validate(&req); msg != "" {
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
+	existing, err := s.store.ListSites(r.Context(), user.ID)
+	if err != nil {
+		s.serverError(w, err)
+		return
+	}
+	if len(existing) >= maxSitesPerUser {
+		writeError(w, http.StatusBadRequest, "you can monitor up to 50 sites")
+		return
+	}
 
-	site, err := s.store.AddSite(r.Context(), req.Name, req.URL, req.Interval)
+	site, err := s.store.AddSite(r.Context(), user.ID, req.Name, req.URL, req.Interval)
 	if err != nil {
 		s.serverError(w, err)
 		return
@@ -135,7 +163,7 @@ func (s *Server) deleteSite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.scheduler.Stop(site.ID)
-	if err := s.store.DeleteSite(r.Context(), site.ID); err != nil {
+	if err := s.store.DeleteSite(r.Context(), site.ID, site.UserID); err != nil {
 		s.serverError(w, err)
 		return
 	}
@@ -186,15 +214,15 @@ func validate(req *createRequest) string {
 	return ""
 }
 
-// lookup reads {id} from the path and loads the site, writing an error
-// response itself when that fails.
+// lookup reads {id} from the path and loads that site if it belongs to the
+// logged-in user, writing an error response itself when that fails.
 func (s *Server) lookup(w http.ResponseWriter, r *http.Request) (store.Site, bool) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "site id must be a number")
 		return store.Site{}, false
 	}
-	site, err := s.store.GetSite(r.Context(), id)
+	site, err := s.store.GetSite(r.Context(), id, currentUser(r.Context()).ID)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "site not found")
 		return store.Site{}, false
@@ -236,6 +264,18 @@ func (s *Server) status(r *http.Request, site store.Site) (SiteStatus, error) {
 	return st, nil
 }
 
+// decodeJSON reads a small JSON body into v, writing a 400 on failure.
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return false
+	}
+	return true
+}
+
 func (s *Server) serverError(w http.ResponseWriter, err error) {
 	s.logger.Error("request failed", "err", err)
 	writeError(w, http.StatusInternalServerError, "internal server error")
@@ -270,10 +310,24 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
 		// The dashboard polls GET /api/sites every few seconds, so only log
-		// changes and failures to keep the output readable.
-		if strings.HasPrefix(r.URL.Path, "/api/") && (r.Method != http.MethodGet || rec.status >= 400) {
+		// changes and failures to keep the output readable. 401s are normal
+		// before logging in.
+		if strings.HasPrefix(r.URL.Path, "/api/") &&
+			(r.Method != http.MethodGet || (rec.status >= 400 && rec.status != http.StatusUnauthorized)) {
 			s.logger.Info("request", "method", r.Method, "path", r.URL.Path,
 				"status", rec.status, "duration", time.Since(start).Round(time.Microsecond))
 		}
+	})
+}
+
+// securityHeaders adds browser hardening headers to every response.
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "same-origin")
+		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
+		next.ServeHTTP(w, r)
 	})
 }

@@ -5,7 +5,9 @@
 //
 //	PORT       port to listen on            (default 8080)
 //	DB_PATH    SQLite database file          (default uptime.db)
-//	RETENTION  how long to keep check results (default 168h, i.e. 7 days)
+//	RETENTION     how long to keep check results (default 168h, i.e. 7 days)
+//	ALLOW_SIGNUP  let anyone create an account   (default true)
+//	TRUST_PROXY   trust X-Forwarded-* headers     (default false; true behind Fly.io etc.)
 package main
 
 import (
@@ -52,7 +54,7 @@ func run(logger *slog.Logger) error {
 	defer db.Close()
 
 	manager := monitor.NewManager(ctx, monitor.NewChecker(10*time.Second), db, logger)
-	sites, err := db.ListSites(ctx)
+	sites, err := db.ListAllSites(ctx)
 	if err != nil {
 		return err
 	}
@@ -64,8 +66,11 @@ func run(logger *slog.Logger) error {
 	go pruneLoop(ctx, db, retention, logger)
 
 	srv := &http.Server{
-		Addr:              ":" + port,
-		Handler:           api.New(db, manager, logger, web.Static()),
+		Addr: ":" + port,
+		Handler: api.New(db, manager, logger, web.Static(), api.Options{
+			AllowSignup: getenv("ALLOW_SIGNUP", "true") == "true",
+			TrustProxy:  getenv("TRUST_PROXY", "false") == "true",
+		}),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

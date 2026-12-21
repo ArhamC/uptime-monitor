@@ -1,4 +1,4 @@
-// Package store persists monitored sites and their check results in SQLite.
+// Package store persists users, monitored sites and check results in SQLite.
 package store
 
 import (
@@ -6,17 +6,32 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // pure-Go SQLite driver (no C compiler needed)
 )
 
-// ErrNotFound is returned when a site does not exist.
-var ErrNotFound = errors.New("not found")
+var (
+	// ErrNotFound is returned when a row does not exist (or belongs to someone else).
+	ErrNotFound = errors.New("not found")
+	// ErrEmailTaken is returned when registering an email that already has an account.
+	ErrEmailTaken = errors.New("email already registered")
+)
+
+// User is an account that owns sites.
+type User struct {
+	ID             int64     `json:"id"`
+	Email          string    `json:"email"`
+	CreatedAt      time.Time `json:"created_at"`
+	DiscordWebhook string    `json:"discord_webhook"`
+	AlertEmail     string    `json:"alert_email"`
+}
 
 // Site is a URL that is checked on a fixed interval.
 type Site struct {
 	ID        int64     `json:"id"`
+	UserID    int64     `json:"-"`
 	Name      string    `json:"name"`
 	URL       string    `json:"url"`
 	Interval  int       `json:"interval_seconds"`
@@ -46,27 +61,47 @@ type Store struct {
 	db *sql.DB
 }
 
-const schema = `
-CREATE TABLE IF NOT EXISTS sites (
-	id               INTEGER PRIMARY KEY AUTOINCREMENT,
-	name             TEXT    NOT NULL,
-	url              TEXT    NOT NULL,
-	interval_seconds INTEGER NOT NULL,
-	created_at       INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS checks (
-	id          INTEGER PRIMARY KEY AUTOINCREMENT,
-	site_id     INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
-	checked_at  INTEGER NOT NULL,
-	up          INTEGER NOT NULL,
-	status_code INTEGER NOT NULL,
-	response_ms INTEGER NOT NULL,
-	error       TEXT    NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_checks_site_time ON checks(site_id, checked_at);
-`
+// migrations are applied in order; SQLite's user_version pragma records how
+// many have run, so each one runs exactly once per database.
+var migrations = []string{
+	// 1: sites and checks
+	`CREATE TABLE IF NOT EXISTS sites (
+		id               INTEGER PRIMARY KEY AUTOINCREMENT,
+		name             TEXT    NOT NULL,
+		url              TEXT    NOT NULL,
+		interval_seconds INTEGER NOT NULL,
+		created_at       INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS checks (
+		id          INTEGER PRIMARY KEY AUTOINCREMENT,
+		site_id     INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+		checked_at  INTEGER NOT NULL,
+		up          INTEGER NOT NULL,
+		status_code INTEGER NOT NULL,
+		response_ms INTEGER NOT NULL,
+		error       TEXT    NOT NULL DEFAULT ''
+	);
+	CREATE INDEX IF NOT EXISTS idx_checks_site_time ON checks(site_id, checked_at);`,
 
-// Open opens (or creates) the database at path and applies the schema.
+	// 2: user accounts, login sessions, and site ownership
+	`CREATE TABLE users (
+		id              INTEGER PRIMARY KEY AUTOINCREMENT,
+		email           TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+		password_hash   TEXT    NOT NULL,
+		created_at      INTEGER NOT NULL,
+		discord_webhook TEXT    NOT NULL DEFAULT '',
+		alert_email     TEXT    NOT NULL DEFAULT ''
+	);
+	CREATE TABLE sessions (
+		token_hash TEXT    PRIMARY KEY,
+		user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		expires_at INTEGER NOT NULL
+	);
+	ALTER TABLE sites ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
+	CREATE INDEX idx_sites_user ON sites(user_id);`,
+}
+
+// Open opens (or creates) the database at path and brings its schema up to date.
 // Use ":memory:" for a throwaway in-memory database, handy in tests.
 func Open(path string) (*Store, error) {
 	dsn := path + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
@@ -77,22 +112,139 @@ func Open(path string) (*Store, error) {
 	// SQLite allows one writer at a time; a single connection avoids
 	// "database is locked" errors and keeps :memory: databases shared.
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema); err != nil {
+	s := &Store{db: db}
+	if err := s.migrate(); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("apply schema: %w", err)
+		return nil, err
 	}
-	return &Store{db: db}, nil
+	return s, nil
+}
+
+func (s *Store) migrate() error {
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+	for i := version; i < len(migrations); i++ {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(migrations[i]); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("migration %d: %w", i+1, err)
+		}
+		// PRAGMA can't take a bound parameter, but i is our own integer.
+		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, i+1)); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-// AddSite inserts a new site and returns it with its ID filled in.
-func (s *Store) AddSite(ctx context.Context, name, url string, interval int) (Site, error) {
+// ---------- users ----------
+
+// CreateUser adds an account. The first account ever created also takes
+// ownership of any sites left over from before accounts existed.
+func (s *Store) CreateUser(ctx context.Context, email, passwordHash string) (User, error) {
 	now := time.Now().UTC()
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO sites (name, url, interval_seconds, created_at) VALUES (?, ?, ?, ?)`,
-		name, url, interval, now.Unix())
+		`INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)`,
+		email, passwordHash, now.Unix())
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return User{}, ErrEmailTaken
+		}
+		return User{}, fmt.Errorf("insert user: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return User{}, err
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE sites SET user_id = ? WHERE user_id IS NULL`, id); err != nil {
+		return User{}, fmt.Errorf("adopt sites: %w", err)
+	}
+	return User{ID: id, Email: email, CreatedAt: now.Truncate(time.Second)}, nil
+}
+
+const userColumns = `id, email, created_at, discord_webhook, alert_email`
+
+func scanUser(row interface{ Scan(...any) error }, extra ...any) (User, error) {
+	var u User
+	var created int64
+	dest := append([]any{&u.ID, &u.Email, &created, &u.DiscordWebhook, &u.AlertEmail}, extra...)
+	if err := row.Scan(dest...); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return User{}, ErrNotFound
+		}
+		return User{}, err
+	}
+	u.CreatedAt = time.Unix(created, 0).UTC()
+	return u, nil
+}
+
+// UserByEmail returns an account and its password hash, for logging in.
+func (s *Store) UserByEmail(ctx context.Context, email string) (User, string, error) {
+	var hash string
+	u, err := scanUser(s.db.QueryRowContext(ctx,
+		`SELECT `+userColumns+`, password_hash FROM users WHERE email = ?`, email), &hash)
+	return u, hash, err
+}
+
+// UserByID returns an account.
+func (s *Store) UserByID(ctx context.Context, id int64) (User, error) {
+	return scanUser(s.db.QueryRowContext(ctx, `SELECT `+userColumns+` FROM users WHERE id = ?`, id))
+}
+
+// UpdateAlertSettings sets where a user's down alerts are sent ("" turns one off).
+func (s *Store) UpdateAlertSettings(ctx context.Context, userID int64, discordWebhook, alertEmail string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE users SET discord_webhook = ?, alert_email = ? WHERE id = ?`,
+		discordWebhook, alertEmail, userID)
+	return err
+}
+
+// ---------- sessions ----------
+
+// CreateSession stores a login session. Only a hash of the token is kept, so
+// a leaked database can't be used to log in.
+func (s *Store) CreateSession(ctx context.Context, tokenHash string, userID int64, expires time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)`,
+		tokenHash, userID, expires.UTC().Unix())
+	return err
+}
+
+// UserBySession returns the user a non-expired session belongs to.
+func (s *Store) UserBySession(ctx context.Context, tokenHash string) (User, error) {
+	return scanUser(s.db.QueryRowContext(ctx,
+		`SELECT u.id, u.email, u.created_at, u.discord_webhook, u.alert_email
+		 FROM sessions s JOIN users u ON u.id = s.user_id
+		 WHERE s.token_hash = ? AND s.expires_at > ?`,
+		tokenHash, time.Now().UTC().Unix()))
+}
+
+// DeleteSession logs a session out.
+func (s *Store) DeleteSession(ctx context.Context, tokenHash string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE token_hash = ?`, tokenHash)
+	return err
+}
+
+// ---------- sites ----------
+
+// AddSite inserts a new site owned by userID.
+func (s *Store) AddSite(ctx context.Context, userID int64, name, url string, interval int) (Site, error) {
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO sites (user_id, name, url, interval_seconds, created_at) VALUES (?, ?, ?, ?, ?)`,
+		userID, name, url, interval, now.Unix())
 	if err != nil {
 		return Site{}, fmt.Errorf("insert site: %w", err)
 	}
@@ -100,13 +252,13 @@ func (s *Store) AddSite(ctx context.Context, name, url string, interval int) (Si
 	if err != nil {
 		return Site{}, err
 	}
-	return Site{ID: id, Name: name, URL: url, Interval: interval, CreatedAt: now.Truncate(time.Second)}, nil
+	return Site{ID: id, UserID: userID, Name: name, URL: url, Interval: interval, CreatedAt: now.Truncate(time.Second)}, nil
 }
 
-// ListSites returns all sites, oldest first.
-func (s *Store) ListSites(ctx context.Context) ([]Site, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, url, interval_seconds, created_at FROM sites ORDER BY id`)
+const siteColumns = `id, COALESCE(user_id, 0), name, url, interval_seconds, created_at`
+
+func (s *Store) querySites(ctx context.Context, where string, args ...any) ([]Site, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+siteColumns+` FROM sites `+where+` ORDER BY id`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list sites: %w", err)
 	}
@@ -116,7 +268,7 @@ func (s *Store) ListSites(ctx context.Context) ([]Site, error) {
 	for rows.Next() {
 		var site Site
 		var created int64
-		if err := rows.Scan(&site.ID, &site.Name, &site.URL, &site.Interval, &created); err != nil {
+		if err := rows.Scan(&site.ID, &site.UserID, &site.Name, &site.URL, &site.Interval, &created); err != nil {
 			return nil, err
 		}
 		site.CreatedAt = time.Unix(created, 0).UTC()
@@ -125,26 +277,32 @@ func (s *Store) ListSites(ctx context.Context) ([]Site, error) {
 	return sites, rows.Err()
 }
 
-// GetSite returns one site, or ErrNotFound.
-func (s *Store) GetSite(ctx context.Context, id int64) (Site, error) {
-	var site Site
-	var created int64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, url, interval_seconds, created_at FROM sites WHERE id = ?`, id).
-		Scan(&site.ID, &site.Name, &site.URL, &site.Interval, &created)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Site{}, ErrNotFound
-	}
-	if err != nil {
-		return Site{}, fmt.Errorf("get site: %w", err)
-	}
-	site.CreatedAt = time.Unix(created, 0).UTC()
-	return site, nil
+// ListSites returns one user's sites, oldest first.
+func (s *Store) ListSites(ctx context.Context, userID int64) ([]Site, error) {
+	return s.querySites(ctx, `WHERE user_id = ?`, userID)
 }
 
-// DeleteSite removes a site and (through ON DELETE CASCADE) its checks.
-func (s *Store) DeleteSite(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM sites WHERE id = ?`, id)
+// ListAllSites returns every user's sites, for the monitor to start up with.
+func (s *Store) ListAllSites(ctx context.Context) ([]Site, error) {
+	return s.querySites(ctx, ``)
+}
+
+// GetSite returns one of a user's sites. Another user's site counts as
+// ErrNotFound, so the API never reveals that it exists.
+func (s *Store) GetSite(ctx context.Context, id, userID int64) (Site, error) {
+	sites, err := s.querySites(ctx, `WHERE id = ? AND user_id = ?`, id, userID)
+	if err != nil {
+		return Site{}, err
+	}
+	if len(sites) == 0 {
+		return Site{}, ErrNotFound
+	}
+	return sites[0], nil
+}
+
+// DeleteSite removes a user's site and (through ON DELETE CASCADE) its checks.
+func (s *Store) DeleteSite(ctx context.Context, id, userID int64) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM sites WHERE id = ? AND user_id = ?`, id, userID)
 	if err != nil {
 		return fmt.Errorf("delete site: %w", err)
 	}
@@ -153,6 +311,8 @@ func (s *Store) DeleteSite(ctx context.Context, id int64) error {
 	}
 	return nil
 }
+
+// ---------- checks ----------
 
 // AddCheck records the result of one check.
 func (s *Store) AddCheck(ctx context.Context, c Check) error {
@@ -209,11 +369,15 @@ func (s *Store) StatsSince(ctx context.Context, siteID int64, since time.Time) (
 	return st, nil
 }
 
-// PruneBefore deletes checks older than cutoff so the database stays small.
+// PruneBefore deletes checks older than cutoff, and expired sessions, so the
+// database stays small.
 func (s *Store) PruneBefore(ctx context.Context, cutoff time.Time) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM checks WHERE checked_at < ?`, cutoff.UTC().UnixMilli())
 	if err != nil {
 		return 0, fmt.Errorf("prune: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at < ?`, time.Now().UTC().Unix()); err != nil {
+		return 0, fmt.Errorf("prune sessions: %w", err)
 	}
 	return res.RowsAffected()
 }
