@@ -3,12 +3,18 @@ package alert
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/smtp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/ArhamC/uptime-monitor/internal/store"
 )
 
 func TestValidDiscordWebhook(t *testing.T) {
@@ -106,6 +112,45 @@ func TestMailerDisabledWithoutHost(t *testing.T) {
 	}
 	if err := m.Send("me@example.com", Event{}); err == nil {
 		t.Error("sending through a nil Mailer should explain that email is off")
+	}
+}
+
+type fakeUsers map[int64]store.User
+
+func (f fakeUsers) UserByID(_ context.Context, id int64) (store.User, error) {
+	u, ok := f[id]
+	if !ok {
+		return store.User{}, store.ErrNotFound
+	}
+	return u, nil
+}
+
+func TestDispatcherSendsToSiteOwner(t *testing.T) {
+	var mu sync.Mutex
+	received := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		received++
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	users := fakeUsers{
+		1: {ID: 1, DiscordWebhook: srv.URL},
+		2: {ID: 2}, // no channels set up
+	}
+	d := NewDispatcher(users, NewDiscord(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	d.SiteChanged(store.Site{UserID: 1, Name: "A"}, Event{Down: true, At: time.Now()})
+	d.SiteChanged(store.Site{UserID: 2, Name: "B"}, Event{Down: true, At: time.Now()})
+	d.Wait()
+
+	if received != 1 {
+		t.Errorf("webhook got %d alerts, want 1 (only user 1 has one set up)", received)
+	}
+	if err := d.SendTest(context.Background(), users[2]); !errors.Is(err, ErrNoChannels) {
+		t.Errorf("test alert with no channels: err = %v, want ErrNoChannels", err)
 	}
 }
 

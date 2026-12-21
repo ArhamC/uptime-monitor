@@ -46,11 +46,13 @@ func (d *Dispatcher) SiteChanged(site store.Site, e Event) {
 			d.logger.Error("alert: owner lookup failed", "site", site.Name, "err", err)
 			return
 		}
-		if err := d.send(ctx, user, e); err != nil {
+		sent, err := d.send(ctx, user, e)
+		if err != nil {
 			d.logger.Error("alert: sending failed", "site", site.Name, "err", err)
-			return
 		}
-		d.logger.Info("alert sent", "site", site.Name, "down", e.Down)
+		if sent > 0 {
+			d.logger.Info("alert sent", "site", site.Name, "down", e.Down, "channels", sent)
+		}
 	}()
 }
 
@@ -63,23 +65,30 @@ func (d *Dispatcher) SendTest(ctx context.Context, user store.User) error {
 	if user.DiscordWebhook == "" && user.AlertEmail == "" {
 		return ErrNoChannels
 	}
-	return d.send(ctx, user, Event{Test: true, At: time.Now()})
+	_, err := d.send(ctx, user, Event{Test: true, At: time.Now()})
+	return err
 }
 
-// send delivers to every configured channel; one failing doesn't stop the other.
-func (d *Dispatcher) send(ctx context.Context, user store.User, e Event) error {
+// send delivers to every configured channel and reports how many succeeded;
+// one failing doesn't stop the other.
+func (d *Dispatcher) send(ctx context.Context, user store.User, e Event) (int, error) {
+	sent := 0
 	var errs []error
 	if user.DiscordWebhook != "" {
 		if err := d.discord.Send(ctx, user.DiscordWebhook, e); err != nil {
 			errs = append(errs, err)
+		} else {
+			sent++
 		}
 	}
 	if user.AlertEmail != "" && d.mailer != nil {
 		if err := d.mailer.Send(user.AlertEmail, e); err != nil {
 			errs = append(errs, err)
+		} else {
+			sent++
 		}
 	}
-	return errors.Join(errs...)
+	return sent, errors.Join(errs...)
 }
 
 // Wait blocks until alerts that are still being sent have finished.
