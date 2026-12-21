@@ -39,5 +39,13 @@ jobs:
         run: |
           docker volume create smoke-data
           docker run -d --name smoke -p 8080:8080 -v smoke-data:/data uptime-monitor
-          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://localhost:8080/healthz
+          # Wait up to 30s for the app to answer. Until it listens, Docker's
+          # port proxy resets connections, so retry on any error.
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8080/healthz; then ok=1; break; fi
+            sleep 1
+          done
+          echo; echo "--- container logs ---"
           docker logs smoke
+          test "$ok" = 1
