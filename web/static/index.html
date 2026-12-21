@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Uptime Monitor</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="pulse" aria-hidden="true"></span>
+      <h1>Uptime Monitor</h1>
+    </div>
+    <div class="summary" id="summary" aria-live="polite">Loading…</div>
+  </header>
+
+  <main>
+    <section class="panel">
+      <h2>Add a site</h2>
+      <form id="add-form" autocomplete="off">
+        <label>
+          <span>Name</span>
+          <input name="name" placeholder="My blog" required maxlength="100">
+        </label>
+        <label class="grow">
+          <span>URL</span>
+          <input name="url" type="url" placeholder="https://example.com" required>
+        </label>
+        <label>
+          <span>Check every</span>
+          <select name="interval_seconds">
+            <option value="10">10 seconds</option>
+            <option value="30">30 seconds</option>
+            <option value="60" selected>1 minute</option>
+            <option value="300">5 minutes</option>
+            <option value="900">15 minutes</option>
+          </select>
+        </label>
+        <button type="submit">Add site</button>
+      </form>
+      <p class="form-error" id="form-error" role="alert"></p>
+    </section>
+
+    <section>
+      <div class="grid" id="sites"></div>
+      <p class="empty" id="empty" hidden>No sites yet. Add one above to start monitoring.</p>
+    </section>
+  </main>
+
+  <template id="site-template">
+    <article class="card">
+      <div class="card-head">
+        <div class="titles">
+          <h3 class="name"></h3>
+          <a class="url" target="_blank" rel="noopener noreferrer"></a>
+        </div>
+        <span class="badge"></span>
+      </div>
+      <div class="bars" aria-label="Last 30 checks"></div>
+      <dl class="stats">
+        <div><dt>Uptime (24h)</dt><dd class="uptime"></dd></div>
+        <div><dt>Avg response</dt><dd class="avg"></dd></div>
+        <div><dt>Last check</dt><dd class="last"></dd></div>
+      </dl>
+      <div class="card-foot">
+        <span class="detail"></span>
+        <button class="delete" type="button">Remove</button>
+      </div>
+    </article>
+  </template>
+
+  <script src="/app.js"></script>
+</body>
+</html>

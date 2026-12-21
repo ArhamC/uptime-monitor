@@ -1,0 +1,11 @@
+# Local database (created when you run the app)
+*.db
+*.db-shm
+*.db-wal
+
+# Local editor/tool settings
+.claude/
+
+# Built binaries
+*.exe
+/uptime-monitor

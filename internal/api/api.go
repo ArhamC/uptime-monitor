@@ -1,0 +1,279 @@
+// Package api exposes the monitor over HTTP: a JSON REST API under /api and
+// the dashboard's static files at /.
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ArhamC/uptime-monitor/internal/store"
+)
+
+// Scheduler starts and stops monitoring. *monitor.Manager satisfies it.
+type Scheduler interface {
+	Start(site store.Site)
+	Stop(siteID int64)
+}
+
+const (
+	historyLength   = 30 // checks shown in each dashboard bar chart
+	minInterval     = 10
+	maxInterval     = 3600
+	defaultInterval = 60
+)
+
+// Server holds the API's dependencies.
+type Server struct {
+	store     *store.Store
+	scheduler Scheduler
+	logger    *slog.Logger
+	static    fs.FS
+}
+
+// New builds the HTTP handler for the whole app.
+func New(st *store.Store, sched Scheduler, logger *slog.Logger, static fs.FS) http.Handler {
+	s := &Server{store: st, scheduler: sched, logger: logger, static: static}
+
+	// Go 1.22+ routing: method and path wildcards right in the pattern.
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.health)
+	mux.HandleFunc("GET /api/sites", s.listSites)
+	mux.HandleFunc("POST /api/sites", s.createSite)
+	mux.HandleFunc("GET /api/sites/{id}", s.getSite)
+	mux.HandleFunc("DELETE /api/sites/{id}", s.deleteSite)
+	mux.HandleFunc("GET /api/sites/{id}/checks", s.listChecks)
+	if static != nil {
+		mux.Handle("GET /", http.FileServerFS(static))
+	}
+	return s.logRequests(mux)
+}
+
+// SiteStatus is a site plus everything the dashboard needs to draw it.
+type SiteStatus struct {
+	store.Site
+	Status    string        `json:"status"` // "up", "down" or "pending"
+	LastCheck *store.Check  `json:"last_check"`
+	Stats24h  store.Stats   `json:"stats_24h"`
+	History   []store.Check `json:"history"` // oldest first
+}
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) listSites(w http.ResponseWriter, r *http.Request) {
+	sites, err := s.store.ListSites(r.Context())
+	if err != nil {
+		s.serverError(w, err)
+		return
+	}
+	out := make([]SiteStatus, 0, len(sites))
+	for _, site := range sites {
+		st, err := s.status(r, site)
+		if err != nil {
+			s.serverError(w, err)
+			return
+		}
+		out = append(out, st)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) getSite(w http.ResponseWriter, r *http.Request) {
+	site, ok := s.lookup(w, r)
+	if !ok {
+		return
+	}
+	st, err := s.status(r, site)
+	if err != nil {
+		s.serverError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+type createRequest struct {
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	Interval int    `json:"interval_seconds"`
+}
+
+func (s *Server) createSite(w http.ResponseWriter, r *http.Request) {
+	var req createRequest
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if msg := validate(&req); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+
+	site, err := s.store.AddSite(r.Context(), req.Name, req.URL, req.Interval)
+	if err != nil {
+		s.serverError(w, err)
+		return
+	}
+	s.scheduler.Start(site)
+	w.Header().Set("Location", "/api/sites/"+strconv.FormatInt(site.ID, 10))
+	writeJSON(w, http.StatusCreated, site)
+}
+
+func (s *Server) deleteSite(w http.ResponseWriter, r *http.Request) {
+	site, ok := s.lookup(w, r)
+	if !ok {
+		return
+	}
+	s.scheduler.Stop(site.ID)
+	if err := s.store.DeleteSite(r.Context(), site.ID); err != nil {
+		s.serverError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) listChecks(w http.ResponseWriter, r *http.Request) {
+	site, ok := s.lookup(w, r)
+	if !ok {
+		return
+	}
+	limit := 100
+	if v := r.URL.Query().Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 1000 {
+			writeError(w, http.StatusBadRequest, "limit must be a number from 1 to 1000")
+			return
+		}
+		limit = n
+	}
+	checks, err := s.store.RecentChecks(r.Context(), site.ID, limit)
+	if err != nil {
+		s.serverError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, checks)
+}
+
+// ---------- helpers ----------
+
+// validate checks and normalises a create request, returning an error message.
+func validate(req *createRequest) string {
+	req.Name = strings.TrimSpace(req.Name)
+	req.URL = strings.TrimSpace(req.URL)
+	if req.Name == "" || len(req.Name) > 100 {
+		return "name is required (max 100 characters)"
+	}
+	u, err := url.Parse(req.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "url must be a full http:// or https:// address"
+	}
+	if req.Interval == 0 {
+		req.Interval = defaultInterval
+	}
+	if req.Interval < minInterval || req.Interval > maxInterval {
+		return "interval_seconds must be between 10 and 3600"
+	}
+	return ""
+}
+
+// lookup reads {id} from the path and loads the site, writing an error
+// response itself when that fails.
+func (s *Server) lookup(w http.ResponseWriter, r *http.Request) (store.Site, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "site id must be a number")
+		return store.Site{}, false
+	}
+	site, err := s.store.GetSite(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "site not found")
+		return store.Site{}, false
+	}
+	if err != nil {
+		s.serverError(w, err)
+		return store.Site{}, false
+	}
+	return site, true
+}
+
+func (s *Server) status(r *http.Request, site store.Site) (SiteStatus, error) {
+	ctx := r.Context()
+	recent, err := s.store.RecentChecks(ctx, site.ID, historyLength)
+	if err != nil {
+		return SiteStatus{}, err
+	}
+	stats, err := s.store.StatsSince(ctx, site.ID, time.Now().Add(-24*time.Hour))
+	if err != nil {
+		return SiteStatus{}, err
+	}
+
+	st := SiteStatus{Site: site, Status: "pending", Stats24h: stats}
+	if len(recent) > 0 {
+		last := recent[0]
+		st.LastCheck = &last
+		st.Status = "down"
+		if last.Up {
+			st.Status = "up"
+		}
+	}
+	// RecentChecks is newest-first; charts read left to right, oldest first.
+	for i := len(recent) - 1; i >= 0; i-- {
+		st.History = append(st.History, recent[i])
+	}
+	if st.History == nil {
+		st.History = []store.Check{}
+	}
+	return st, nil
+}
+
+func (s *Server) serverError(w http.ResponseWriter, err error) {
+	s.logger.Error("request failed", "err", err)
+	writeError(w, http.StatusInternalServerError, "internal server error")
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// statusRecorder remembers the status code so it can be logged.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+// logRequests is middleware: it wraps every handler to log method, path,
+// status and duration.
+func (s *Server) logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		// The dashboard polls GET /api/sites every few seconds, so only log
+		// changes and failures to keep the output readable.
+		if strings.HasPrefix(r.URL.Path, "/api/") && (r.Method != http.MethodGet || rec.status >= 400) {
+			s.logger.Info("request", "method", r.Method, "path", r.URL.Path,
+				"status", rec.status, "duration", time.Since(start).Round(time.Microsecond))
+		}
+	})
+}

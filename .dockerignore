@@ -1,0 +1,5 @@
+*.db
+*.db-*
+*.exe
+.git
+.github
