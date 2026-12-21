@@ -10,6 +10,7 @@
 //	TRUST_PROXY   trust X-Forwarded-* headers     (default false; true behind Fly.io etc.)
 //	BLOCK_PRIVATE_IPS  refuse to check private/internal addresses (default false;
 //	              set true on any public server)
+//	DEMO_SITES    add well-known sites to the public homepage on first run (default true)
 //
 // Email alerts are turned on by setting SMTP_HOST, plus SMTP_PORT (default
 // 587), SMTP_USERNAME, SMTP_PASSWORD and SMTP_FROM.
@@ -80,6 +81,16 @@ func run(logger *slog.Logger) error {
 	publicOnly := getenv("BLOCK_PRIVATE_IPS", "false") == "true"
 	checker := monitor.NewChecker(10*time.Second, publicOnly)
 	manager := monitor.NewManager(ctx, checker, db, alerts, logger)
+	if getenv("DEMO_SITES", "true") == "true" {
+		added, err := db.SeedDemoSites(ctx)
+		if err != nil {
+			return err
+		}
+		if len(added) > 0 {
+			logger.Info("added demo sites to the public homepage", "count", len(added))
+		}
+	}
+
 	sites, err := db.ListAllSites(ctx)
 	if err != nil {
 		return err

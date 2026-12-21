@@ -35,6 +35,9 @@ func (d *Dispatcher) EmailEnabled() bool { return d.mailer != nil }
 // SiteChanged sends an alert in the background, so a slow Discord or mail
 // server never delays the next check.
 func (d *Dispatcher) SiteChanged(site store.Site, e Event) {
+	if site.UserID == 0 {
+		return // public demo site: nobody to alert
+	}
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()

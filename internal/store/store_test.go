@@ -129,6 +129,33 @@ func TestFirstUserAdoptsSitesFromBeforeAccounts(t *testing.T) {
 	}
 }
 
+func TestSeedDemoSites(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+
+	added, err := s.SeedDemoSites(ctx)
+	if err != nil || len(added) != len(DemoSites) {
+		t.Fatalf("first seed: added %d, err %v", len(added), err)
+	}
+	again, _ := s.SeedDemoSites(ctx)
+	if len(again) != 0 {
+		t.Errorf("second seed added %d sites, want 0", len(again))
+	}
+	if public, _ := s.ListPublicSites(ctx); len(public) != len(DemoSites) {
+		t.Errorf("public sites = %d, want %d", len(public), len(DemoSites))
+	}
+
+	// Public sites must not be handed to the first user, or show up in their
+	// list, or be deletable by them.
+	u := newTestUser(t, s, "first@example.com")
+	if mine, _ := s.ListSites(ctx, u.ID); len(mine) != 0 {
+		t.Errorf("user owns %d public sites, want 0", len(mine))
+	}
+	if err := s.DeleteSite(ctx, added[0].ID, u.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("user deleted a public site: err = %v", err)
+	}
+}
+
 func TestAlertSettings(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStore(t)

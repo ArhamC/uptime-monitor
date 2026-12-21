@@ -99,6 +99,9 @@ var migrations = []string{
 	);
 	ALTER TABLE sites ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
 	CREATE INDEX idx_sites_user ON sites(user_id);`,
+
+	// 3: public sites shown on the homepage to everyone, owned by no user
+	`ALTER TABLE sites ADD COLUMN public INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // Open opens (or creates) the database at path and brings its schema up to date.
@@ -168,7 +171,7 @@ func (s *Store) CreateUser(ctx context.Context, email, passwordHash string) (Use
 	if err != nil {
 		return User{}, err
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE sites SET user_id = ? WHERE user_id IS NULL`, id); err != nil {
+	if _, err := s.db.ExecContext(ctx, `UPDATE sites SET user_id = ? WHERE user_id IS NULL AND public = 0`, id); err != nil {
 		return User{}, fmt.Errorf("adopt sites: %w", err)
 	}
 	return User{ID: id, Email: email, CreatedAt: now.Truncate(time.Second)}, nil
@@ -280,6 +283,27 @@ func (s *Store) querySites(ctx context.Context, where string, args ...any) ([]Si
 // ListSites returns one user's sites, oldest first.
 func (s *Store) ListSites(ctx context.Context, userID int64) ([]Site, error) {
 	return s.querySites(ctx, `WHERE user_id = ?`, userID)
+}
+
+// ListPublicSites returns the sites shown on the public homepage.
+func (s *Store) ListPublicSites(ctx context.Context) ([]Site, error) {
+	return s.querySites(ctx, `WHERE public = 1`)
+}
+
+// AddPublicSite inserts a site that everyone can see and no user owns.
+func (s *Store) AddPublicSite(ctx context.Context, name, url string, interval int) (Site, error) {
+	now := time.Now().UTC()
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO sites (public, name, url, interval_seconds, created_at) VALUES (1, ?, ?, ?, ?)`,
+		name, url, interval, now.Unix())
+	if err != nil {
+		return Site{}, fmt.Errorf("insert public site: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return Site{}, err
+	}
+	return Site{ID: id, Name: name, URL: url, Interval: interval, CreatedAt: now.Truncate(time.Second)}, nil
 }
 
 // ListAllSites returns every user's sites, for the monitor to start up with.
