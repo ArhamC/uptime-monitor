@@ -10,13 +10,23 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ArhamC/uptime-monitor/internal/alert"
 	"github.com/ArhamC/uptime-monitor/internal/store"
 )
+
+// FailureThreshold is how many failed checks in a row it takes to call a site
+// down. Requiring more than one avoids alerts for a single network blip.
+const FailureThreshold = 2
 
 // Recorder is where check results go. *store.Store satisfies it; tests can
 // pass a fake. Small interfaces like this are idiomatic Go.
 type Recorder interface {
 	AddCheck(ctx context.Context, c store.Check) error
+}
+
+// Alerter is told when a site goes down or recovers. *alert.Dispatcher satisfies it.
+type Alerter interface {
+	SiteChanged(site store.Site, e alert.Event)
 }
 
 // Checker performs a single HTTP check.
@@ -64,6 +74,7 @@ func (c *Checker) Check(ctx context.Context, siteID int64, url string) store.Che
 type Manager struct {
 	checker  *Checker
 	recorder Recorder
+	alerter  Alerter // may be nil
 	logger   *slog.Logger
 
 	mu      sync.Mutex // guards workers
@@ -73,10 +84,12 @@ type Manager struct {
 }
 
 // NewManager creates a Manager. Cancelling ctx stops every worker.
-func NewManager(ctx context.Context, checker *Checker, recorder Recorder, logger *slog.Logger) *Manager {
+// alerter may be nil to turn alerts off.
+func NewManager(ctx context.Context, checker *Checker, recorder Recorder, alerter Alerter, logger *slog.Logger) *Manager {
 	return &Manager{
 		checker:  checker,
 		recorder: recorder,
+		alerter:  alerter,
 		logger:   logger,
 		workers:  make(map[int64]context.CancelFunc),
 		ctx:      ctx,
@@ -128,27 +141,71 @@ func (m *Manager) run(ctx context.Context, site store.Site) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	m.checkOnce(ctx, site) // check right away instead of waiting a full interval
+	// Each worker keeps its own status, so no locking is needed.
+	var status siteStatus
+	check := func() {
+		result, ok := m.checkOnce(ctx, site)
+		if !ok {
+			return
+		}
+		if ev, changed := status.update(result); changed && m.alerter != nil {
+			ev.SiteName, ev.SiteURL = site.Name, site.URL
+			m.alerter.SiteChanged(site, ev)
+		}
+	}
+
+	check() // check right away instead of waiting a full interval
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			m.checkOnce(ctx, site)
+			check()
 		}
 	}
 }
 
-func (m *Manager) checkOnce(ctx context.Context, site store.Site) {
+func (m *Manager) checkOnce(ctx context.Context, site store.Site) (store.Check, bool) {
 	result := m.checker.Check(ctx, site.ID, site.URL)
 	if ctx.Err() != nil {
-		return // stopped mid-request; don't record a bogus failure
+		return result, false // stopped mid-request; don't record a bogus failure
 	}
 	if err := m.recorder.AddCheck(ctx, result); err != nil {
 		m.logger.Error("saving check failed", "site", site.Name, "err", err)
-		return
 	}
 	if !result.Up {
-		m.logger.Warn("site down", "site", site.Name, "url", site.URL, "err", result.Error)
+		m.logger.Warn("check failed", "site", site.Name, "url", site.URL, "err", result.Error)
 	}
+	return result, true
+}
+
+// siteStatus is a small state machine that turns a stream of check results
+// into "went down" and "came back up" events.
+type siteStatus struct {
+	down         bool      // currently considered down (alert sent)
+	failures     int       // consecutive failed checks
+	firstFailure time.Time // when the current run of failures began
+}
+
+// update records one result and returns an event when the status changes.
+func (s *siteStatus) update(c store.Check) (alert.Event, bool) {
+	if c.Up {
+		wasDown := s.down
+		downSince := s.firstFailure
+		*s = siteStatus{}
+		if wasDown {
+			return alert.Event{Down: false, At: c.CheckedAt, Downtime: c.CheckedAt.Sub(downSince)}, true
+		}
+		return alert.Event{}, false
+	}
+
+	if s.failures == 0 {
+		s.firstFailure = c.CheckedAt
+	}
+	s.failures++
+	if !s.down && s.failures >= FailureThreshold {
+		s.down = true
+		return alert.Event{Down: true, At: c.CheckedAt, Reason: c.Error}, true
+	}
+	return alert.Event{}, false
 }

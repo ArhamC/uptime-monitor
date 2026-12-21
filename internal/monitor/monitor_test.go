@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ArhamC/uptime-monitor/internal/alert"
 	"github.com/ArhamC/uptime-monitor/internal/store"
 )
 
@@ -97,7 +98,7 @@ func TestManagerChecksSitesConcurrently(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	rec := &fakeRecorder{}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	m := NewManager(ctx, NewChecker(time.Second), rec, logger)
+	m := NewManager(ctx, NewChecker(time.Second), rec, nil, logger)
 
 	m.Start(store.Site{ID: 1, Name: "a", URL: srv.URL, Interval: 60})
 	m.Start(store.Site{ID: 2, Name: "b", URL: srv.URL, Interval: 60})
@@ -120,6 +121,81 @@ func TestManagerChecksSitesConcurrently(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("workers did not exit after the context was cancelled")
+	}
+}
+
+func TestStatusStateMachine(t *testing.T) {
+	start := time.Now()
+	at := func(sec int) time.Time { return start.Add(time.Duration(sec) * time.Second) }
+	up := func(sec int) store.Check { return store.Check{Up: true, CheckedAt: at(sec)} }
+	fail := func(sec int) store.Check { return store.Check{Up: false, CheckedAt: at(sec), Error: "503"} }
+
+	var s siteStatus
+	steps := []struct {
+		check      store.Check
+		wantChange bool
+		wantDown   bool
+	}{
+		{up(0), false, false},
+		{fail(10), false, false}, // one failure isn't enough
+		{up(20), false, false},   // blip over, no alert
+		{fail(30), false, false},
+		{fail(40), true, true},   // second failure in a row: DOWN
+		{fail(50), false, false}, // still down, don't repeat
+		{up(60), true, false},    // RECOVERED
+		{up(70), false, false},
+	}
+	for i, step := range steps {
+		ev, changed := s.update(step.check)
+		if changed != step.wantChange {
+			t.Fatalf("step %d: changed = %v, want %v", i, changed, step.wantChange)
+		}
+		if changed && ev.Down != step.wantDown {
+			t.Fatalf("step %d: down = %v, want %v", i, ev.Down, step.wantDown)
+		}
+		if changed && !ev.Down && ev.Downtime != 30*time.Second {
+			// Down from the first failure (30s) until recovery (60s).
+			t.Errorf("step %d: downtime = %v, want 30s", i, ev.Downtime)
+		}
+	}
+}
+
+type fakeAlerter struct {
+	mu     sync.Mutex
+	events []alert.Event
+}
+
+func (f *fakeAlerter) SiteChanged(_ store.Site, e alert.Event) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, e)
+}
+
+func (f *fakeAlerter) list() []alert.Event {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]alert.Event(nil), f.events...)
+}
+
+func TestManagerAlertsWhenSiteGoesDown(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	alerter := &fakeAlerter{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	m := NewManager(ctx, NewChecker(time.Second), &fakeRecorder{}, alerter, logger)
+
+	// Interval 1s: first check is immediate, the second a second later.
+	m.Start(store.Site{ID: 1, Name: "Shop", URL: srv.URL, Interval: 1})
+	waitFor(t, func() bool { return len(alerter.list()) == 1 })
+
+	ev := alerter.list()[0]
+	if !ev.Down || ev.SiteName != "Shop" || ev.Reason != "503 Service Unavailable" {
+		t.Errorf("event = %+v", ev)
 	}
 }
 

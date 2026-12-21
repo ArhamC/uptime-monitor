@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -20,6 +21,21 @@ import (
 type Scheduler interface {
 	Start(site store.Site)
 	Stop(siteID int64)
+}
+
+// Alerts sends test alerts. *alert.Dispatcher satisfies it.
+type Alerts interface {
+	SendTest(ctx context.Context, user store.User) error
+	EmailEnabled() bool
+}
+
+// Deps are the parts of the app the API talks to.
+type Deps struct {
+	Store     *store.Store
+	Scheduler Scheduler
+	Alerts    Alerts
+	Logger    *slog.Logger
+	Static    fs.FS // dashboard files; nil to serve only the API
 }
 
 // Options are server settings that come from configuration.
@@ -40,20 +56,23 @@ const (
 type Server struct {
 	store     *store.Store
 	scheduler Scheduler
+	alerts    Alerts
 	logger    *slog.Logger
 	opts      Options
 	limiter   *rateLimiter
 }
 
 // New builds the HTTP handler for the whole app.
-func New(st *store.Store, sched Scheduler, logger *slog.Logger, static fs.FS, opts Options) http.Handler {
+func New(d Deps, opts Options) http.Handler {
 	s := &Server{
-		store:     st,
-		scheduler: sched,
-		logger:    logger,
+		store:     d.Store,
+		scheduler: d.Scheduler,
+		alerts:    d.Alerts,
+		logger:    d.Logger,
 		opts:      opts,
 		limiter:   newRateLimiter(10, time.Minute),
 	}
+	static := d.Static
 
 	// Go 1.22+ routing: method and path wildcards right in the pattern.
 	mux := http.NewServeMux()
@@ -69,6 +88,10 @@ func New(st *store.Store, sched Scheduler, logger *slog.Logger, static fs.FS, op
 	mux.HandleFunc("GET /api/sites/{id}", s.requireUser(s.getSite))
 	mux.HandleFunc("DELETE /api/sites/{id}", s.requireUser(s.deleteSite))
 	mux.HandleFunc("GET /api/sites/{id}/checks", s.requireUser(s.listChecks))
+
+	mux.HandleFunc("GET /api/settings", s.requireUser(s.getSettings))
+	mux.HandleFunc("PUT /api/settings", s.requireUser(s.putSettings))
+	mux.HandleFunc("POST /api/settings/test", s.limit(s.requireUser(s.testAlert)))
 
 	if static != nil {
 		mux.Handle("GET /", http.FileServerFS(static))

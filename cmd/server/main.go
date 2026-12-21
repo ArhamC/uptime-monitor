@@ -3,11 +3,14 @@
 //
 // Configuration comes from environment variables:
 //
-//	PORT       port to listen on            (default 8080)
-//	DB_PATH    SQLite database file          (default uptime.db)
-//	RETENTION     how long to keep check results (default 168h, i.e. 7 days)
-//	ALLOW_SIGNUP  let anyone create an account   (default true)
+//	PORT          port to listen on               (default 8080)
+//	DB_PATH       SQLite database file            (default uptime.db)
+//	RETENTION     how long to keep check results  (default 168h, i.e. 7 days)
+//	ALLOW_SIGNUP  let anyone create an account    (default true)
 //	TRUST_PROXY   trust X-Forwarded-* headers     (default false; true behind Fly.io etc.)
+//
+// Email alerts are turned on by setting SMTP_HOST, plus SMTP_PORT (default
+// 587), SMTP_USERNAME, SMTP_PASSWORD and SMTP_FROM.
 package main
 
 import (
@@ -17,9 +20,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
+	"github.com/ArhamC/uptime-monitor/internal/alert"
 	"github.com/ArhamC/uptime-monitor/internal/api"
 	"github.com/ArhamC/uptime-monitor/internal/monitor"
 	"github.com/ArhamC/uptime-monitor/internal/store"
@@ -53,7 +58,24 @@ func run(logger *slog.Logger) error {
 	}
 	defer db.Close()
 
-	manager := monitor.NewManager(ctx, monitor.NewChecker(10*time.Second), db, logger)
+	smtpPort, err := strconv.Atoi(getenv("SMTP_PORT", "587"))
+	if err != nil {
+		return errors.New("SMTP_PORT must be a number")
+	}
+	mailer, err := alert.NewMailer(alert.SMTPConfig{
+		Host:     os.Getenv("SMTP_HOST"),
+		Port:     smtpPort,
+		Username: os.Getenv("SMTP_USERNAME"),
+		Password: os.Getenv("SMTP_PASSWORD"),
+		From:     os.Getenv("SMTP_FROM"),
+	})
+	if err != nil {
+		return err
+	}
+	logger.Info("alerts ready", "discord", true, "email", mailer != nil)
+	alerts := alert.NewDispatcher(db, alert.NewDiscord(), mailer, logger)
+
+	manager := monitor.NewManager(ctx, monitor.NewChecker(10*time.Second), db, alerts, logger)
 	sites, err := db.ListAllSites(ctx)
 	if err != nil {
 		return err
@@ -67,7 +89,13 @@ func run(logger *slog.Logger) error {
 
 	srv := &http.Server{
 		Addr: ":" + port,
-		Handler: api.New(db, manager, logger, web.Static(), api.Options{
+		Handler: api.New(api.Deps{
+			Store:     db,
+			Scheduler: manager,
+			Alerts:    alerts,
+			Logger:    logger,
+			Static:    web.Static(),
+		}, api.Options{
 			AllowSignup: getenv("ALLOW_SIGNUP", "true") == "true",
 			TrustProxy:  getenv("TRUST_PROXY", "false") == "true",
 		}),
@@ -88,7 +116,7 @@ func run(logger *slog.Logger) error {
 	}
 
 	// Graceful shutdown: stop accepting requests, let in-flight ones finish,
-	// then wait for monitoring goroutines to exit.
+	// then wait for monitoring goroutines and any alerts still being sent.
 	logger.Info("shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -96,6 +124,7 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 	manager.Wait()
+	alerts.Wait()
 	return nil
 }
 

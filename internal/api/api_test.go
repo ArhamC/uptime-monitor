@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ArhamC/uptime-monitor/internal/alert"
 	"github.com/ArhamC/uptime-monitor/internal/store"
 )
 
@@ -36,10 +37,27 @@ func (f *fakeScheduler) Stop(id int64) {
 	f.stopped = append(f.stopped, id)
 }
 
+// fakeAlerts pretends to send test alerts.
+type fakeAlerts struct {
+	email bool
+	sent  int
+}
+
+func (f *fakeAlerts) EmailEnabled() bool { return f.email }
+
+func (f *fakeAlerts) SendTest(_ context.Context, u store.User) error {
+	if u.DiscordWebhook == "" && u.AlertEmail == "" {
+		return alert.ErrNoChannels
+	}
+	f.sent++
+	return nil
+}
+
 type testEnv struct {
-	h     http.Handler
-	store *store.Store
-	sched *fakeScheduler
+	h      http.Handler
+	store  *store.Store
+	sched  *fakeScheduler
+	alerts *fakeAlerts
 }
 
 func setup(t *testing.T, opts ...Options) *testEnv {
@@ -54,8 +72,10 @@ func setup(t *testing.T, opts ...Options) *testEnv {
 		o = opts[0]
 	}
 	sched := &fakeScheduler{}
+	alerts := &fakeAlerts{email: true}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return &testEnv{h: New(st, sched, logger, nil, o), store: st, sched: sched}
+	h := New(Deps{Store: st, Scheduler: sched, Alerts: alerts, Logger: logger}, o)
+	return &testEnv{h: h, store: st, sched: sched, alerts: alerts}
 }
 
 // do sends a request, with a session cookie if one is given.
@@ -328,6 +348,55 @@ func TestBadIDs(t *testing.T) {
 	}
 	if rec := e.do(t, me, "GET", "/api/sites/999", ""); rec.Code != http.StatusNotFound {
 		t.Errorf("unknown id: status %d, want 404", rec.Code)
+	}
+}
+
+// ---------- settings ----------
+
+func TestAlertSettings(t *testing.T) {
+	e := setup(t)
+	me := e.signUp(t, "me@example.com")
+
+	// Nothing set up yet: a test alert explains what to do.
+	if rec := e.do(t, me, "POST", "/api/settings/test", ""); rec.Code != http.StatusBadRequest {
+		t.Errorf("test with no channels: status %d, want 400", rec.Code)
+	}
+
+	body := `{"discord_webhook":"https://discord.com/api/webhooks/1/abc","alert_email":"Ops@Example.com"}`
+	if rec := e.do(t, me, "PUT", "/api/settings", body); rec.Code != http.StatusOK {
+		t.Fatalf("save: status %d, body %s", rec.Code, rec.Body)
+	}
+
+	rec := e.do(t, me, "GET", "/api/settings", "")
+	var got settingsResponse
+	_ = json.NewDecoder(rec.Body).Decode(&got)
+	if got.DiscordWebhook != "https://discord.com/api/webhooks/1/abc" || got.AlertEmail != "ops@example.com" || !got.EmailAvailable {
+		t.Errorf("settings = %+v", got)
+	}
+
+	if rec := e.do(t, me, "POST", "/api/settings/test", ""); rec.Code != http.StatusOK || e.alerts.sent != 1 {
+		t.Errorf("test alert: status %d, sent %d", rec.Code, e.alerts.sent)
+	}
+}
+
+func TestAlertSettingsValidation(t *testing.T) {
+	e := setup(t)
+	me := e.signUp(t, "me@example.com")
+	for name, body := range map[string]string{
+		"not discord": `{"discord_webhook":"https://evil.example/api/webhooks/1/abc","alert_email":""}`,
+		"bad email":   `{"discord_webhook":"","alert_email":"nope"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if rec := e.do(t, me, "PUT", "/api/settings", body); rec.Code != http.StatusBadRequest {
+				t.Errorf("status %d, want 400", rec.Code)
+			}
+		})
+	}
+
+	e.alerts.email = false
+	rec := e.do(t, me, "PUT", "/api/settings", `{"discord_webhook":"","alert_email":"me@example.com"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("email when the server has no SMTP: status %d, want 400", rec.Code)
 	}
 }
 
