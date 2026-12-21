@@ -108,6 +108,7 @@ func run(logger *slog.Logger) error {
 			Store:     db,
 			Scheduler: manager,
 			Alerts:    alerts,
+			Checker:   checker,
 			Logger:    logger,
 			Static:    web.Static(),
 		}, api.Options{

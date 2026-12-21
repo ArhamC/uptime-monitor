@@ -34,6 +34,7 @@ type Deps struct {
 	Store     *store.Store
 	Scheduler Scheduler
 	Alerts    Alerts
+	Checker   Checker // for one-off checks from the homepage
 	Logger    *slog.Logger
 	Static    fs.FS // dashboard files; nil to serve only the API
 }
@@ -57,9 +58,11 @@ type Server struct {
 	store     *store.Store
 	scheduler Scheduler
 	alerts    Alerts
+	checker   Checker
 	logger    *slog.Logger
 	opts      Options
-	limiter   *rateLimiter
+	limiter   *rateLimiter // login, sign-up, test alerts
+	checks    *rateLimiter // one-off checks from the homepage
 }
 
 // New builds the HTTP handler for the whole app.
@@ -68,15 +71,21 @@ func New(d Deps, opts Options) http.Handler {
 		store:     d.Store,
 		scheduler: d.Scheduler,
 		alerts:    d.Alerts,
+		checker:   d.Checker,
 		logger:    d.Logger,
 		opts:      opts,
 		limiter:   newRateLimiter(10, time.Minute),
+		checks:    newRateLimiter(20, time.Minute),
 	}
 	static := d.Static
 
 	// Go 1.22+ routing: method and path wildcards right in the pattern.
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
+
+	// Public: no login needed.
+	mux.HandleFunc("GET /api/public/sites", s.listPublicSites)
+	mux.HandleFunc("POST /api/check", s.limitWith(s.checks, s.checkNow))
 
 	mux.HandleFunc("POST /api/auth/register", s.limit(s.register))
 	mux.HandleFunc("POST /api/auth/login", s.limit(s.login))

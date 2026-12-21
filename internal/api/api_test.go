@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -53,11 +54,23 @@ func (f *fakeAlerts) SendTest(_ context.Context, u store.User) error {
 	return nil
 }
 
+// fakeChecker answers instantly: any URL containing "down" is down.
+type fakeChecker struct{ urls []string }
+
+func (f *fakeChecker) Check(_ context.Context, _ int64, url string) store.Check {
+	f.urls = append(f.urls, url)
+	if strings.Contains(url, "down") {
+		return store.Check{Up: false, StatusCode: 503, Error: "503 Service Unavailable", CheckedAt: time.Now()}
+	}
+	return store.Check{Up: true, StatusCode: 200, ResponseMS: 42, CheckedAt: time.Now()}
+}
+
 type testEnv struct {
-	h      http.Handler
-	store  *store.Store
-	sched  *fakeScheduler
-	alerts *fakeAlerts
+	checker *fakeChecker
+	h       http.Handler
+	store   *store.Store
+	sched   *fakeScheduler
+	alerts  *fakeAlerts
 }
 
 func setup(t *testing.T, opts ...Options) *testEnv {
@@ -74,8 +87,9 @@ func setup(t *testing.T, opts ...Options) *testEnv {
 	sched := &fakeScheduler{}
 	alerts := &fakeAlerts{email: true}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := New(Deps{Store: st, Scheduler: sched, Alerts: alerts, Logger: logger}, o)
-	return &testEnv{h: h, store: st, sched: sched, alerts: alerts}
+	checker := &fakeChecker{}
+	h := New(Deps{Store: st, Scheduler: sched, Alerts: alerts, Checker: checker, Logger: logger}, o)
+	return &testEnv{h: h, store: st, sched: sched, alerts: alerts, checker: checker}
 }
 
 // do sends a request, with a session cookie if one is given.
@@ -348,6 +362,86 @@ func TestBadIDs(t *testing.T) {
 	}
 	if rec := e.do(t, me, "GET", "/api/sites/999", ""); rec.Code != http.StatusNotFound {
 		t.Errorf("unknown id: status %d, want 404", rec.Code)
+	}
+}
+
+// ---------- public homepage ----------
+
+func TestPublicSitesNeedNoLoginAndAreSearchable(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	_, _ = e.store.AddPublicSite(ctx, "GitHub", "https://github.com", 60)
+	_, _ = e.store.AddPublicSite(ctx, "Go", "https://go.dev", 60)
+
+	list := func(path string) []SiteStatus {
+		t.Helper()
+		rec := e.do(t, nil, "GET", path, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status %d", path, rec.Code)
+		}
+		var sites []SiteStatus
+		_ = json.NewDecoder(rec.Body).Decode(&sites)
+		return sites
+	}
+
+	if got := list("/api/public/sites"); len(got) != 2 {
+		t.Errorf("all: %d sites, want 2", len(got))
+	}
+	if got := list("/api/public/sites?q=GIT"); len(got) != 1 || got[0].Name != "GitHub" {
+		t.Errorf("q=GIT: %+v", got)
+	}
+	if got := list("/api/public/sites?q=go.dev"); len(got) != 1 || got[0].Name != "Go" {
+		t.Errorf("q=go.dev (matches URL): %+v", got)
+	}
+	if got := list("/api/public/sites?q=nothing"); len(got) != 0 {
+		t.Errorf("q=nothing: %d sites, want 0", len(got))
+	}
+}
+
+func TestPublicSitesDontIncludePrivateOnes(t *testing.T) {
+	e := setup(t)
+	me := e.signUp(t, "me@example.com")
+	e.do(t, me, "POST", "/api/sites", `{"name":"My secret site","url":"https://example.com"}`)
+
+	rec := e.do(t, nil, "GET", "/api/public/sites", "")
+	if strings.Contains(rec.Body.String(), "secret") {
+		t.Error("a user's own site leaked onto the public homepage")
+	}
+}
+
+func TestCheckNow(t *testing.T) {
+	e := setup(t)
+
+	rec := e.do(t, nil, "POST", "/api/check", `{"url":"example.com"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, body %s", rec.Code, rec.Body)
+	}
+	var got CheckResult
+	_ = json.NewDecoder(rec.Body).Decode(&got)
+	if !got.Up || got.URL != "https://example.com" || got.ResponseMS != 42 {
+		t.Errorf("result = %+v (a bare domain should become https://)", got)
+	}
+
+	rec = e.do(t, nil, "POST", "/api/check", `{"url":"https://down.example.com"}`)
+	_ = json.NewDecoder(rec.Body).Decode(&got)
+	if got.Up || got.Error == "" {
+		t.Errorf("down site: %+v", got)
+	}
+
+	for _, bad := range []string{`{"url":""}`, `{"url":"hello"}`, `{"url":"ftp://example.com"}`} {
+		if rec := e.do(t, nil, "POST", "/api/check", bad); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", bad, rec.Code)
+		}
+	}
+}
+
+func TestCheckNowIsRateLimited(t *testing.T) {
+	e := setup(t)
+	for i := 0; i < 20; i++ {
+		e.do(t, nil, "POST", "/api/check", `{"url":"example.com"}`)
+	}
+	if rec := e.do(t, nil, "POST", "/api/check", `{"url":"example.com"}`); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("21st check: status %d, want 429", rec.Code)
 	}
 }
 

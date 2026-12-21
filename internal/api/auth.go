@@ -227,8 +227,12 @@ func (l *rateLimiter) allow(key string) bool {
 }
 
 func (s *Server) limit(next http.HandlerFunc) http.HandlerFunc {
+	return s.limitWith(s.limiter, next)
+}
+
+func (s *Server) limitWith(l *rateLimiter, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.limiter.allow(s.clientIP(r)) {
+		if !l.allow(s.clientIP(r)) {
 			w.Header().Set("Retry-After", "60")
 			writeError(w, http.StatusTooManyRequests, "too many attempts, try again in a minute")
 			return
