@@ -8,6 +8,8 @@
 //	RETENTION     how long to keep check results  (default 168h, i.e. 7 days)
 //	ALLOW_SIGNUP  let anyone create an account    (default true)
 //	TRUST_PROXY   trust X-Forwarded-* headers     (default false; true behind Fly.io etc.)
+//	BLOCK_PRIVATE_IPS  refuse to check private/internal addresses (default false;
+//	              set true on any public server)
 //
 // Email alerts are turned on by setting SMTP_HOST, plus SMTP_PORT (default
 // 587), SMTP_USERNAME, SMTP_PASSWORD and SMTP_FROM.
@@ -75,7 +77,9 @@ func run(logger *slog.Logger) error {
 	logger.Info("alerts ready", "discord", true, "email", mailer != nil)
 	alerts := alert.NewDispatcher(db, alert.NewDiscord(), mailer, logger)
 
-	manager := monitor.NewManager(ctx, monitor.NewChecker(10*time.Second), db, alerts, logger)
+	publicOnly := getenv("BLOCK_PRIVATE_IPS", "false") == "true"
+	checker := monitor.NewChecker(10*time.Second, publicOnly)
+	manager := monitor.NewManager(ctx, checker, db, alerts, logger)
 	sites, err := db.ListAllSites(ctx)
 	if err != nil {
 		return err

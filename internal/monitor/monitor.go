@@ -34,9 +34,15 @@ type Checker struct {
 	Client *http.Client
 }
 
-// NewChecker returns a Checker whose requests give up after timeout.
-func NewChecker(timeout time.Duration) *Checker {
-	return &Checker{Client: &http.Client{Timeout: timeout}}
+// NewChecker returns a Checker whose requests give up after timeout. With
+// publicOnly set, it refuses to connect to private and internal addresses
+// (see safedial.go); turn that on whenever strangers can add sites.
+func NewChecker(timeout time.Duration, publicOnly bool) *Checker {
+	client := &http.Client{Timeout: timeout}
+	if publicOnly {
+		client.Transport = safeTransport()
+	}
+	return &Checker{Client: client}
 }
 
 // Check requests url once. A site is "up" if it answers with a status below 400.

@@ -32,7 +32,7 @@ func TestCheckerStatusCodes(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			got := NewChecker(time.Second).Check(context.Background(), 1, srv.URL)
+			got := NewChecker(time.Second, false).Check(context.Background(), 1, srv.URL)
 			if got.Up != tt.wantUp || got.StatusCode != tt.status {
 				t.Errorf("got up=%v status=%d, want up=%v status=%d", got.Up, got.StatusCode, tt.wantUp, tt.status)
 			}
@@ -52,14 +52,14 @@ func TestCheckerTimeout(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	got := NewChecker(100*time.Millisecond).Check(context.Background(), 1, srv.URL)
+	got := NewChecker(100*time.Millisecond, false).Check(context.Background(), 1, srv.URL)
 	if got.Up || got.Error == "" {
 		t.Errorf("a slow site should be reported down with an error, got %+v", got)
 	}
 }
 
 func TestCheckerUnreachable(t *testing.T) {
-	got := NewChecker(time.Second).Check(context.Background(), 1, "http://127.0.0.1:1")
+	got := NewChecker(time.Second, false).Check(context.Background(), 1, "http://127.0.0.1:1")
 	if got.Up || got.Error == "" {
 		t.Errorf("an unreachable site should be down, got %+v", got)
 	}
@@ -98,7 +98,7 @@ func TestManagerChecksSitesConcurrently(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	rec := &fakeRecorder{}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	m := NewManager(ctx, NewChecker(time.Second), rec, nil, logger)
+	m := NewManager(ctx, NewChecker(time.Second, false), rec, nil, logger)
 
 	m.Start(store.Site{ID: 1, Name: "a", URL: srv.URL, Interval: 60})
 	m.Start(store.Site{ID: 2, Name: "b", URL: srv.URL, Interval: 60})
@@ -187,7 +187,7 @@ func TestManagerAlertsWhenSiteGoesDown(t *testing.T) {
 	defer cancel()
 	alerter := &fakeAlerter{}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	m := NewManager(ctx, NewChecker(time.Second), &fakeRecorder{}, alerter, logger)
+	m := NewManager(ctx, NewChecker(time.Second, false), &fakeRecorder{}, alerter, logger)
 
 	// Interval 1s: first check is immediate, the second a second later.
 	m.Start(store.Site{ID: 1, Name: "Shop", URL: srv.URL, Interval: 1})
