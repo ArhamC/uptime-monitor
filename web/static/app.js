@@ -1,16 +1,23 @@
-// Dashboard: polls the REST API every few seconds and redraws the site cards.
-// Plain JavaScript, no build step. User-entered text is always inserted with
-// textContent (never innerHTML) so a site name can't inject HTML.
+// Dashboard: shows a login form until you're signed in, then polls the REST
+// API every few seconds and redraws the site cards. Plain JavaScript, no
+// build step. User-entered text is always inserted with textContent (never
+// innerHTML) so a site name can't inject HTML.
 
 const REFRESH_MS = 5000;
 const HISTORY = 30;
 
-const grid = document.getElementById("sites");
-const empty = document.getElementById("empty");
-const summary = document.getElementById("summary");
-const form = document.getElementById("add-form");
-const formError = document.getElementById("form-error");
-const template = document.getElementById("site-template");
+const $ = (id) => document.getElementById(id);
+const grid = $("sites");
+const empty = $("empty");
+const summary = $("summary");
+const form = $("add-form");
+const formError = $("form-error");
+const template = $("site-template");
+
+let refreshTimer = null;
+let signingUp = false;
+
+class AuthError extends Error {}
 
 async function api(method, path, body) {
   const res = await fetch(path, {
@@ -18,12 +25,49 @@ async function api(method, path, body) {
     headers: body ? { "Content-Type": "application/json" } : {},
     body: body ? JSON.stringify(body) : undefined,
   });
+  if (res.status === 401 && !path.startsWith("/api/auth/login")) {
+    throw new AuthError("please log in");
+  }
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     throw new Error(data.error || `Request failed (${res.status})`);
   }
   return res.status === 204 ? null : res.json();
 }
+
+// ---------- views ----------
+
+function showApp(user) {
+  $("auth-view").hidden = true;
+  $("app-view").hidden = false;
+  $("top-right").hidden = false;
+  $("who").textContent = user.email;
+  refresh();
+  clearInterval(refreshTimer);
+  refreshTimer = setInterval(refresh, REFRESH_MS);
+}
+
+function showAuth() {
+  clearInterval(refreshTimer);
+  $("app-view").hidden = true;
+  $("top-right").hidden = true;
+  $("auth-view").hidden = false;
+  grid.replaceChildren();
+  $("auth-form").querySelector("input[name=email]").focus();
+}
+
+function setAuthMode(signUp) {
+  signingUp = signUp;
+  $("auth-title").textContent = signUp ? "Create an account" : "Log in";
+  $("auth-submit").textContent = signUp ? "Sign up" : "Log in";
+  $("switch-text").textContent = signUp ? "Already have an account?" : "No account yet?";
+  $("auth-switch").textContent = signUp ? "Log in" : "Create one";
+  $("auth-form").querySelector("input[name=password]").autocomplete =
+    signUp ? "new-password" : "current-password";
+  $("auth-error").textContent = "";
+}
+
+// ---------- site cards ----------
 
 function timeAgo(iso) {
   const secs = Math.max(0, Math.round((Date.now() - new Date(iso)) / 1000));
@@ -90,7 +134,7 @@ function renderCard(site) {
       await api("DELETE", `/api/sites/${site.id}`);
       refresh();
     } catch (err) {
-      alert(err.message);
+      handleError(err, (msg) => alert(msg));
     }
   });
   return card;
@@ -109,6 +153,15 @@ function renderSummary(sites) {
   summary.append(strong, ` · ${up} of ${sites.length} up`);
 }
 
+// A 401 anywhere means the session ended: go back to the login form.
+function handleError(err, show) {
+  if (err instanceof AuthError) {
+    showAuth();
+  } else {
+    show(err.message);
+  }
+}
+
 async function refresh() {
   try {
     const sites = await api("GET", "/api/sites");
@@ -116,9 +169,11 @@ async function refresh() {
     empty.hidden = sites.length > 0;
     renderSummary(sites);
   } catch (err) {
-    summary.textContent = "Can't reach the server";
+    handleError(err, () => { summary.textContent = "Can't reach the server"; });
   }
 }
+
+// ---------- events ----------
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -137,11 +192,38 @@ form.addEventListener("submit", async (event) => {
     setTimeout(refresh, 1500);
     refresh();
   } catch (err) {
-    formError.textContent = err.message;
+    handleError(err, (msg) => { formError.textContent = msg; });
   } finally {
     button.disabled = false;
   }
 });
 
-refresh();
-setInterval(refresh, REFRESH_MS);
+$("auth-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const data = new FormData(event.target);
+  const button = $("auth-submit");
+  button.disabled = true;
+  $("auth-error").textContent = "";
+  try {
+    const user = await api("POST", signingUp ? "/api/auth/register" : "/api/auth/login", {
+      email: data.get("email"),
+      password: data.get("password"),
+    });
+    event.target.reset();
+    showApp(user);
+  } catch (err) {
+    $("auth-error").textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$("auth-switch").addEventListener("click", () => setAuthMode(!signingUp));
+
+$("logout").addEventListener("click", async () => {
+  await api("POST", "/api/auth/logout").catch(() => {});
+  showAuth();
+});
+
+// On load: already logged in (session cookie still valid)? Go straight in.
+api("GET", "/api/auth/me").then(showApp).catch(showAuth);

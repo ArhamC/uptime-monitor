@@ -12,10 +12,38 @@
       <span class="pulse" aria-hidden="true"></span>
       <h1>Uptime Monitor</h1>
     </div>
-    <div class="summary" id="summary" aria-live="polite">Loading…</div>
+    <div class="top-right" id="top-right" hidden>
+      <div class="summary" id="summary" aria-live="polite"></div>
+      <span class="who" id="who"></span>
+      <button class="ghost" id="logout" type="button">Log out</button>
+    </div>
   </header>
 
-  <main>
+  <!-- Shown when logged out -->
+  <main id="auth-view" class="auth" hidden>
+    <section class="panel auth-panel">
+      <h2 id="auth-title">Log in</h2>
+      <form id="auth-form">
+        <label>
+          <span>Email</span>
+          <input name="email" type="email" autocomplete="email" required>
+        </label>
+        <label>
+          <span>Password</span>
+          <input name="password" type="password" autocomplete="current-password" required minlength="8" maxlength="72">
+        </label>
+        <button type="submit" id="auth-submit">Log in</button>
+      </form>
+      <p class="form-error" id="auth-error" role="alert"></p>
+      <p class="switch">
+        <span id="switch-text">No account yet?</span>
+        <button class="link" id="auth-switch" type="button">Create one</button>
+      </p>
+    </section>
+  </main>
+
+  <!-- Shown when logged in -->
+  <main id="app-view" hidden>
     <section class="panel">
       <h2>Add a site</h2>
       <form id="add-form" autocomplete="off">

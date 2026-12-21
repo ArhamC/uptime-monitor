@@ -14,6 +14,9 @@
 
 * { box-sizing: border-box; }
 
+/* Elements with display: flex would otherwise ignore the hidden attribute. */
+[hidden] { display: none !important; }
+
 body {
   margin: 0;
   background: var(--bg);
@@ -49,6 +52,34 @@ h2 { font-size: 15px; margin: 0 0 12px; color: var(--muted); font-weight: 600; }
 
 .summary { color: var(--muted); }
 .summary strong { color: var(--text); }
+
+.top-right { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.who { color: var(--muted); font-size: 14px; padding-left: 16px; border-left: 1px solid var(--border); }
+
+button.ghost {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--text);
+  padding: 6px 12px;
+  font-size: 14px;
+}
+button.ghost:hover { border-color: var(--muted); }
+
+button.link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent);
+  font-weight: 600;
+}
+button.link:hover { text-decoration: underline; }
+
+.auth { display: flex; justify-content: center; padding-top: 64px; }
+.auth-panel { width: 100%; max-width: 380px; }
+.auth-panel h2 { color: var(--text); font-size: 20px; margin-bottom: 16px; }
+.auth-panel form { flex-direction: column; align-items: stretch; }
+.auth-panel button[type="submit"] { margin-top: 4px; }
+.switch { margin: 8px 0 0; color: var(--muted); font-size: 14px; }
 
 main { max-width: 1200px; margin: 0 auto; padding: 24px 32px 48px; }
 
