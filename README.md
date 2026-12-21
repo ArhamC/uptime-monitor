@@ -9,9 +9,10 @@ by a REST API. It ships as a single binary, with the dashboard compiled in.
 
 ## Features
 
+- **Public homepage, no account needed**: a live status board of popular sites (Google, GitHub, Wikipedia...) that you can search, plus an instant "is it up?" check for any address
 - **Concurrent monitoring**: each site runs in its own goroutine on its own interval (10s to 1h)
 - **Down and recovery alerts** to a Discord webhook and/or email. A site counts as down only after 2 failed checks in a row, and the recovery alert says how long it was down
-- **User accounts**: each user sees and manages only their own sites
+- **Optional user accounts**: sign up to add your own sites and alerts; each user sees and manages only their own
 - **Live dashboard**: status, 24-hour uptime, average response time and a chart of the last 30 checks, refreshed every 5 seconds
 - **REST API**: JSON endpoints for sites, checks, accounts and alert settings
 - **Security**
@@ -62,7 +63,8 @@ Requires Go 1.22 or newer.
 go run ./cmd/server
 ```
 
-Open <http://localhost:8080>, create an account, and add a site.
+Open <http://localhost:8080>. The homepage shows the public status board
+right away; create an account to add your own sites.
 
 ### Configuration
 
@@ -74,6 +76,7 @@ Open <http://localhost:8080>, create an account, and add a site.
 | `ALLOW_SIGNUP`      | `true`      | Let anyone create an account                                 |
 | `TRUST_PROXY`       | `false`     | Trust `X-Forwarded-*` / `Fly-Client-IP` (behind a proxy only) |
 | `BLOCK_PRIVATE_IPS` | `false`     | Refuse to check private/internal IPs (**set on public servers**) |
+| `DEMO_SITES`        | `true`      | Add popular sites to the public homepage on first run        |
 | `SMTP_HOST`         |             | Mail server; setting this turns on email alerts              |
 | `SMTP_PORT`         | `587`       | Mail server port (STARTTLS)                                  |
 | `SMTP_USERNAME`     |             | Mail server login                                            |
@@ -114,11 +117,13 @@ To run a private instance, create your account and then `fly secrets set ALLOW_S
 
 ## API
 
-All `/api/sites` and `/api/settings` routes require a session cookie from
-logging in.
+The public routes need no login. All `/api/sites` and `/api/settings` routes
+require a session cookie from logging in.
 
 | Method   | Path                            | Description                                   |
 |----------|---------------------------------|-----------------------------------------------|
+| `GET`    | `/api/public/sites?q=`          | Public status board, optionally searched      |
+| `POST`   | `/api/check`                    | Check any URL once, right now (rate limited)  |
 | `POST`   | `/api/auth/register`            | Create an account and log in                  |
 | `POST`   | `/api/auth/login`               | Log in (sets the session cookie)              |
 | `POST`   | `/api/auth/logout`              | Log out                                       |
