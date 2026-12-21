@@ -117,6 +117,14 @@ button[type="submit"]:hover { filter: brightness(1.1); }
 button:disabled { opacity: .6; cursor: wait; }
 
 .form-error { color: var(--down); margin: 10px 0 0; min-height: 1.5em; font-size: 14px; }
+.form-msg { margin: 10px 0 0; min-height: 1.5em; font-size: 14px; color: var(--up); }
+.form-msg.error { color: var(--down); }
+
+.hint { color: var(--muted); margin: -4px 0 16px; font-size: 14px; }
+label small { color: var(--muted); font-size: 12px; }
+.actions { display: flex; gap: 8px; }
+input:disabled { opacity: .5; }
+button.ghost.active { border-color: var(--accent); color: var(--accent); }
 
 .grid {
   display: grid;

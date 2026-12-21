@@ -52,6 +52,8 @@ function showAuth() {
   $("app-view").hidden = true;
   $("top-right").hidden = true;
   $("auth-view").hidden = false;
+  $("settings").hidden = true;
+  $("settings-toggle").classList.remove("active");
   grid.replaceChildren();
   $("auth-form").querySelector("input[name=email]").focus();
 }
@@ -219,6 +221,71 @@ $("auth-form").addEventListener("submit", async (event) => {
 });
 
 $("auth-switch").addEventListener("click", () => setAuthMode(!signingUp));
+
+// ---------- alert settings ----------
+
+const settingsForm = $("settings-form");
+
+function settingsMessage(text, isError = false) {
+  const msg = $("settings-msg");
+  msg.textContent = text;
+  msg.classList.toggle("error", isError);
+}
+
+async function loadSettings() {
+  try {
+    const s = await api("GET", "/api/settings");
+    settingsForm.discord_webhook.value = s.discord_webhook;
+    settingsForm.alert_email.value = s.alert_email;
+    settingsForm.alert_email.disabled = !s.email_available;
+    $("email-note").textContent = s.email_available
+      ? "Leave blank to turn off email alerts"
+      : "Email isn't set up on this server (no SMTP settings), so only Discord works";
+  } catch (err) {
+    handleError(err, (msg) => settingsMessage(msg, true));
+  }
+}
+
+$("settings-toggle").addEventListener("click", () => {
+  const panel = $("settings");
+  panel.hidden = !panel.hidden;
+  $("settings-toggle").classList.toggle("active", !panel.hidden);
+  $("settings-toggle").setAttribute("aria-expanded", String(!panel.hidden));
+  settingsMessage("");
+  if (!panel.hidden) loadSettings();
+});
+
+async function saveSettings() {
+  await api("PUT", "/api/settings", {
+    discord_webhook: settingsForm.discord_webhook.value,
+    alert_email: settingsForm.alert_email.disabled ? "" : settingsForm.alert_email.value,
+  });
+}
+
+settingsForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    await saveSettings();
+    settingsMessage("Saved.");
+  } catch (err) {
+    handleError(err, (msg) => settingsMessage(msg, true));
+  }
+});
+
+$("test-alert").addEventListener("click", async () => {
+  const button = $("test-alert");
+  button.disabled = true;
+  settingsMessage("Sending…");
+  try {
+    await saveSettings(); // test what's in the form, not what was saved before
+    await api("POST", "/api/settings/test");
+    settingsMessage("Test alert sent. Check Discord or your inbox.");
+  } catch (err) {
+    handleError(err, (msg) => settingsMessage(msg, true));
+  } finally {
+    button.disabled = false;
+  }
+});
 
 $("logout").addEventListener("click", async () => {
   await api("POST", "/api/auth/logout").catch(() => {});
